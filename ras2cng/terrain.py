@@ -238,7 +238,27 @@ def consolidate_terrain_files(
     console.print(f"[bold]Terrain consolidation:[/bold] {len(sources)} TIFF(s)")
     merged_tif = output_dir / f"{terrain_name}_merged.tif"
     merge_engine, merge_fallback = select_terrain_merge_engine(sources)
-    accel_selection = select_accelerator(accelerator, target="terrio")
+    if merge_engine == "terrio":
+        import terrio
+
+        from ras2cng.accelerator import effective_selection_for_kwargs, terrio_gpu_kwargs
+
+        accel_selection = select_accelerator(accelerator, target="terrio")
+        gpu_kw = terrio_gpu_kwargs(accel_selection, terrio.warp, op_name="terrio.warp")
+        accel_selection = effective_selection_for_kwargs(
+            accel_selection, gpu_kw, op_name="terrio.warp"
+        )
+    else:
+        from ras2cng.accelerator import cpu_fallback_selection
+
+        accel_selection = cpu_fallback_selection(
+            accelerator,
+            target="rasterio",
+            reason=(
+                "terrain consolidation uses CPU-only rasterio merge engine "
+                "(set RAS2CNG_TERRAIN_MERGE_ENGINE=terrio for terrio)"
+            ),
+        )
     if merge_fallback:
         console.print(f"  [yellow]Note:[/yellow] terrain merge uses rasterio: {merge_fallback}")
     _merge_tifs(

@@ -2722,7 +2722,11 @@ def map_plan(
     except ImportError as exc:
         raise FastMapUnavailable(f"ras-commander has no RasFim: {exc}") from exc
 
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     plan_hdf = Path(plan_hdf)
@@ -2760,6 +2764,9 @@ def map_plan(
                     # Level pools at the storage areas' Maximum Water Surface.
                     scope["storage_areas"] = {"wsel_max": "Max"}
                 accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_horizontal_profiles)
+                accel_sel = effective_selection_for_kwargs(
+                    accel_sel, accel_kw, op_name="RasFim.map_horizontal_profiles"
+                )
                 manifest = RasFim.map_horizontal_profiles(
                     cells, terrain_tif, work, profiles=["wsel_max"],
                     hdf_path=plan_hdf, **scope, **common, **accel_kw,
@@ -2769,6 +2776,9 @@ def map_plan(
                 pretty = render["mode"] == "slopingPretty"
                 writer = _select_product_writer(product_writer, velocity=want_velocity)
                 accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_sloping_profiles)
+                accel_sel = effective_selection_for_kwargs(
+                    accel_sel, accel_kw, op_name="RasFim.map_sloping_profiles"
+                )
                 final_fmt_kw: dict[str, Any] = {}
                 if direct_cog and not want_velocity and final_format_area_matched_supported():
                     if _has_kwargs(RasFim.map_sloping_profiles, "final_format"):
@@ -2939,10 +2949,17 @@ def map_velocity(
         extra["velocity_depth"] = velocity_depth
     if _product_writer_kwarg():
         extra["product_writer"] = "rasterio"  # native delivery excludes velocity
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_sloping_profiles)
+    accel_sel = effective_selection_for_kwargs(
+        accel_sel, accel_kw, op_name="RasFim.map_sloping_profiles"
+    )
     work = Path(tempfile.mkdtemp(prefix=".fast-map-velocity-", dir=output_dir))
     try:
         try:
@@ -3089,10 +3106,17 @@ def map_derived(
         pretty_kwargs = {
             name: bool(render.get(name)) for name in SLOPING_PRETTY_OPTIONS
         }
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_derived_max)
+    accel_sel = effective_selection_for_kwargs(
+        accel_sel, accel_kw, op_name="RasFim.map_derived_max"
+    )
     budget = _effective_working_mib(max_working_mib, accel_sel)
     work = Path(tempfile.mkdtemp(prefix=".fast-map-derived-", dir=output_dir))
     try:
@@ -3246,10 +3270,17 @@ def map_shear(
     output_dir.mkdir(parents=True, exist_ok=True)
     if _check_scope(RasFim, plan_hdf, _render_storage_areas(render)):
         raise FastMapUnavailable("shear stress is not qualified with storage-area surfaces")
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_sloping_profiles)
+    accel_sel = effective_selection_for_kwargs(
+        accel_sel, accel_kw, op_name="RasFim.map_sloping_profiles"
+    )
     work = Path(tempfile.mkdtemp(prefix=".fast-map-shear-", dir=output_dir))
     try:
         try:
@@ -3415,10 +3446,17 @@ def map_whole_simulation(
         requested.remove(FAST_MAP_DURATION)
         if not requested:
             return {}
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_whole_simulation)
+    accel_sel = effective_selection_for_kwargs(
+        accel_sel, accel_kw, op_name="RasFim.map_whole_simulation"
+    )
     work = Path(tempfile.mkdtemp(prefix=".fast-map-adr-", dir=output_dir))
     try:
         try:
@@ -3596,10 +3634,17 @@ def map_boundary(
             "deterministic Rust inundation boundaries do not include storage-area "
             "surfaces (--fast-map-boundary-method native-serial does)"
         )
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_inundation_boundaries)
+    accel_sel = effective_selection_for_kwargs(
+        accel_sel, accel_kw, op_name="RasFim.map_inundation_boundaries"
+    )
     method_kwargs: dict[str, Any] = (
         {"method": "native_serial", "allow_unqualified": True} if native else {}
     )
@@ -3749,10 +3794,17 @@ def map_plan_bundle(
     except ImportError as exc:
         raise FastMapUnavailable(f"ras-commander has no RasFim: {exc}") from exc
 
-    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+    from ras2cng.accelerator import (
+        effective_selection_for_kwargs,
+        fast_map_accelerator_kwargs,
+        select_accelerator,
+    )
 
     accel_sel = select_accelerator(accelerator, target="fast-map")
     accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_plan_bundle)
+    accel_sel = effective_selection_for_kwargs(
+        accel_sel, accel_kw, op_name="RasFim.map_plan_bundle"
+    )
 
     plan_hdf = Path(plan_hdf)
     output_dir = Path(output_dir)
@@ -3827,6 +3879,9 @@ def map_plan_bundle(
         result.accelerator = accel_sel.to_manifest_dict()
         direct_cogs: list[str] = []
 
+        # Validate every requested product BEFORE moving any file into output_dir
+        # so a mid-bundle failure never leaves partial artifacts in the live plan dir.
+        validated_moves: list[tuple[str, Path, Path, bool]] = []
         for name in requested:
             engine_key = FAST_MAP_DERIVED_TYPES.get(name, name)
             entry = rows.get(engine_key) if engine_key in rows else rows.get(name)
@@ -3844,8 +3899,10 @@ def map_plan_bundle(
                 is_cog = False
             if not source or not Path(source).is_file():
                 raise RuntimeError(f"fast-map plan-bundle reported no {name} product")
-            target = output_dir / target_names[name]
-            os.replace(source, target)
+            validated_moves.append((name, Path(source), output_dir / target_names[name], is_cog))
+
+        for name, source_path, target, is_cog in validated_moves:
+            os.replace(source_path, target)
             result[name] = [target]
             if is_cog:
                 direct_cogs.append(name)

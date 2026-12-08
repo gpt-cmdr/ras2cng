@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -694,7 +695,8 @@ def test_warp_gpu_strict_raises_without_gpu(tmp_path: Path, monkeypatch):
 def test_cli_commands_expose_accelerator_option(cmd: str):
     res = runner.invoke(app, [cmd, "--help"])
     assert res.exit_code == 0, res.output
-    assert "--accelerator" in res.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--accelerator" in plain
 
 
 def test_cli_accelerator_option_propagates_and_validates(tmp_path: Path, monkeypatch):
@@ -824,4 +826,232 @@ def test_mapping_convert_to_cog_adopts_direct_cog_without_rewrite(tmp_path: Path
     assert out_cog.name == "Depth (Max)_cog.tif"
     assert out_cog.is_file()
     assert cog.validate_cog(out_cog, require_rio_cogeo=True).valid
+
+
+def test_pmtiles_cli_rejects_accelerator_for_non_geotiff(tmp_path: Path):
+    pq = tmp_path / "layer.parquet"
+    pq.write_bytes(b"")
+    res = runner.invoke(
+        app,
+        ["pmtiles", str(pq), str(tmp_path / "out.pmtiles"), "--accelerator", "gpu_strict"],
+    )
+    assert res.exit_code != 0
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "GeoTIFF" in plain
+
+
+def test_effective_selection_demotes_when_callable_has_no_gpu_kwargs():
+    sel = accelerator.AcceleratorSelection(
+        requested="auto",
+        active="gpu",
+        target="terrio",
+        gpu_adapter="Intel(R) UHD Graphics 750",
+        gpu_backend="Vulkan",
+    )
+    eff = accelerator.effective_selection_for_kwargs(sel, {}, op_name="terrio.dem")
+    assert eff.active == "cpu"
+    assert eff.gpu_adapter is None
+    assert eff.gpu_backend is None
+    assert eff.fallback_reason and "terrio.dem" in eff.fallback_reason
+
+
+def test_gate_single_pass_rio_requires_layout_checked(tmp_path: Path, monkeypatch):
+    fake_path = tmp_path / "out.tif"
+    fake_path.write_bytes(b"")
+    monkeypatch.setattr(
+        cog,
+        "validate_cog",
+        lambda *a, **kw: cog.CogValidation(
+            path=fake_path,
+            valid=True,
+            layout_checked=False,
+            errors=[],
+        ),
+    )
+    with pytest.raises(cog._TerrioReportMismatch):
+        cog._gate_single_pass_rio(fake_path)
+
+
+def test_adopt_rejects_blocksize_mismatch_even_without_overviews(tmp_path: Path):
+    small = _write_test_tif(tmp_path / "small.tif", width=256, height=256)
+    small_cog = tmp_path / "small_128.tif"
+    # Build a valid 256x256 lossless COG with 128px blocks (0 overview levels for blocksize=512).
+    cog.area_matched_cog(
+        small,
+        small_cog,
+        blocksize=128,
+        lerc_max_z_error=None,
+        scratch_dir=tmp_path,
+    )
+    # Requesting blocksize=512 produces factors=[] — adoption must still reject 128!=512.
+    adopted = cog.adopt_area_matched_cog(
+        small_cog,
+        tmp_path / "adopted.tif",
+        blocksize=512,
+        lerc_max_z_error=None,
+    )
+    assert adopted is None
+    assert not (tmp_path / "adopted.tif").exists()
+
+
+def test_cog_gpu_strict_never_falls_back_to_gdal(tmp_path: Path, monkeypatch):
+    src = _write_test_tif(tmp_path / "src.tif", width=600, height=600)
+    fake_terrio = types.ModuleType("terrio")
+    monkeypatch.setattr(cog, "terrio_cog_writer", lambda: fake_terrio)
+    monkeypatch.setattr(cog, "_terrio_area_matched_cog", lambda *a, **kw: None)
+    with pytest.raises(accelerator.AcceleratorUnavailableError):
+        cog.area_matched_cog(src, tmp_path / "dst.tif", accelerator="gpu_strict")
+
+    def _boom(*a, **kw):
+        raise RuntimeError("transient gpu error")
+
+    monkeypatch.setattr(cog, "_terrio_area_matched_cog", _boom)
+    with pytest.raises(accelerator.AcceleratorUnavailableError):
+        cog.area_matched_cog(src, tmp_path / "dst2.tif", accelerator="gpu_strict")
+
+
+def test_warp_gpu_strict_does_not_retry_on_cpu_rasterio(tmp_path: Path, monkeypatch):
+    src = _write_test_tif(tmp_path / "src.tif", width=64, height=64)
+    monkeypatch.setattr(warp, "terrio_warp_supported", lambda: True)
+
+    def _boom(*a, **kw):
+        raise RuntimeError("gpu warp failure")
+
+    monkeypatch.setattr(warp, "_reproject_terrio", _boom)
+    monkeypatch.setattr(
+        warp,
+        "_reproject_rasterio",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fall back to rasterio")),
+    )
+    with pytest.raises(accelerator.AcceleratorUnavailableError):
+        warp.reproject_path(
+            src, tmp_path / "dst.tif", dst_crs="EPSG:4326", accelerator="gpu_strict"
+        )
+
+
+def test_terrain_rasterio_merge_rejects_gpu_strict_and_records_cpu_fallback(
+    tmp_path: Path, monkeypatch
+):
+    src = _write_test_tif(tmp_path / "t1.tif", width=64, height=64)
+    # Simulate GPU-capable terrio while default merge engine remains rasterio.
+    monkeypatch.setattr(
+        accelerator,
+        "terrio_gpu_info",
+        lambda: {
+            "available": True,
+            "adapter": "Intel(R) UHD Graphics 750",
+            "backend": "Vulkan",
+            "device_type": "IntegratedGpu",
+            "is_uma": True,
+            "methods": ["warp"],
+            "reason": None,
+        },
+    )
+    monkeypatch.setenv(warp.TERRAIN_MERGE_ENGINE_ENV, "rasterio")
+
+    with pytest.raises(accelerator.AcceleratorUnavailableError):
+        terrain.consolidate_terrain_files(
+            [src], tmp_path / "strict_out", terrain_name="T", accelerator="gpu_strict"
+        )
+
+    out_dir = tmp_path / "auto_out"
+    terrain.consolidate_terrain_files(
+        [src], out_dir, terrain_name="T", accelerator="auto"
+    )
+    prov = json.loads((out_dir / "T_terrain-provenance.json").read_text(encoding="utf-8"))
+    assert prov["merge_engine"] == "rasterio"
+    assert prov["accelerator"]["accelerator"] == "cpu"
+    assert prov["accelerator"]["target"] == "rasterio"
+    assert "gpu_adapter" not in prov["accelerator"]
+    assert prov["accelerator"].get("fallback_reason")
+
+
+def test_map_plan_bundle_stages_atomically_on_mid_bundle_failure(tmp_path: Path, monkeypatch):
+    plan_hdf = tmp_path / "model.p01.hdf"
+    plan_hdf.write_bytes(b"")
+    terr = _write_test_tif(tmp_path / "terr.tif", width=64, height=64)
+    out_dir = tmp_path / "plan_out"
+    out_dir.mkdir()
+    existing_wse = out_dir / "WSE (Max).tif"
+    existing_wse.write_bytes(b"ORIGINAL_WSE")
+
+    class _FakeRasFim:
+        @staticmethod
+        def map_plan_bundle(plan_hdf, terrain_tif, work_dir, **kwargs):
+            good = Path(work_dir) / "wse.tif"
+            good.write_bytes(b"NEW_WSE")
+            return {
+                "wse": {"status": "complete", "tif": str(good)},
+                "depth": {"status": "failed", "error": "boom"},
+            }
+
+    fake_pkg = types.ModuleType("ras_commander")
+    fake_pkg.RasFim = _FakeRasFim
+    fake_fim = types.ModuleType("ras_commander.fim")
+    fake_fim.__path__ = []
+    fake_fim.RasFim = _FakeRasFim
+    fake_fim_errors = types.ModuleType("ras_commander.fim.errors")
+    fake_fim_errors.FimUnsupportedError = RuntimeError
+    monkeypatch.setitem(sys.modules, "ras_commander", fake_pkg)
+    monkeypatch.setitem(sys.modules, "ras_commander.fim", fake_fim)
+    monkeypatch.setitem(sys.modules, "ras_commander.fim.errors", fake_fim_errors)
+    monkeypatch.setattr(fast_map, "plan_bundle_supported", lambda: True)
+    monkeypatch.setattr(fast_map, "_check_scope", lambda *a, **kw: False)
+
+    with pytest.raises(RuntimeError, match="depth failed"):
+        fast_map.map_plan_bundle(
+            plan_hdf,
+            terr,
+            out_dir,
+            map_types=["wse", "depth"],
+            render={"mode": "sloping"},
+            accelerator="cpu",
+        )
+    # Existing live WSE file must remain untouched when depth failed.
+    assert existing_wse.read_bytes() == b"ORIGINAL_WSE"
+
+
+def test_stored_maps_overwrite_preserves_existing_cog_on_render_failure(
+    tmp_path: Path, monkeypatch
+):
+    from ras2cng import stored_maps
+
+    archive_dir = tmp_path / "archive"
+    viewer_dir = tmp_path / "viewer"
+    viewer_dir.mkdir()
+    (archive_dir / "stored-maps" / "p01").mkdir(parents=True)
+    (archive_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    (viewer_dir / "manifest.json").write_text('{"tilesets": []}', encoding="utf-8")
+    live_cog = archive_dir / "stored-maps" / "p01" / "depth-max.cog.tif"
+    live_cog.write_bytes(b"PREVIOUS_PUBLISHED_COG")
+
+    maps_dir = tmp_path / "maps"
+    (maps_dir / "p01").mkdir(parents=True)
+    new_src = maps_dir / "p01" / "Depth (Max)_cog.tif"
+    new_src.write_bytes(b"NEW_CANDIDATE_COG")
+
+    manifest_obj = Manifest(
+        project={"name": "Fake", "crs": "EPSG:2271"},
+        results=[{"plan_id": "p01", "geom_id": "g01", "completed": True}],
+    )
+    monkeypatch.setattr(Manifest, "load", classmethod(lambda cls, p: manifest_obj))
+    monkeypatch.setattr(
+        stored_maps,
+        "package_maplibre_stored_map",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            accelerator.AcceleratorUnavailableError("gpu_strict rejected on GDAL")
+        ),
+    )
+
+    with pytest.raises(accelerator.AcceleratorUnavailableError):
+        stored_maps.import_rasprocess_stored_maps(
+            maps_dir,
+            archive_dir,
+            viewer_dir,
+            require_all=False,
+            overwrite=True,
+            accelerator="gpu_strict",
+        )
+    assert live_cog.read_bytes() == b"PREVIOUS_PUBLISHED_COG"
+
 

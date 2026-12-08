@@ -409,10 +409,19 @@ def generate_result_maps(
     console.print(f"  Profile : {profile}")
 
     engine = _fast_map.resolve_map_engine(map_engine)
-    accel_selection = select_accelerator(
-        resolved_accelerator,
-        target="fast-map" if engine == _fast_map.FAST_MAP else "terrio",
-    )
+    if engine == _fast_map.FAST_MAP:
+        accel_selection = select_accelerator(
+            resolved_accelerator,
+            target="fast-map",
+        )
+    else:
+        from ras2cng.accelerator import cpu_fallback_selection
+
+        accel_selection = cpu_fallback_selection(
+            resolved_accelerator,
+            target="rasmapper",
+            reason="RAS Mapper mapping engine is CPU-only",
+        )
     terrain_resolver = None
     if engine == _fast_map.FAST_MAP:
         rust_products = ["WSE/Depth"]
@@ -682,10 +691,13 @@ def generate_result_maps(
                 allow_direct_cog = bool(
                     convert_cog and not reproject_wgs84 and min_depth <= 0.0
                 )
+                # Explicit --fast-map-writer (rasterio / terrio) bypasses bundle
+                # planning so the per-group path honors the requested writer.
+                bundle_allowed = fast_map_plan_bundle and fast_map_writer in (None, "auto")
                 bundle_types, _ = _fast_map.plan_bundle_plan(
                     requested_types,
                     fast_render,
-                    enabled=fast_map_plan_bundle,
+                    enabled=bundle_allowed,
                     fast_map_velocity=fast_map_velocity,
                     fast_map_derived=fast_map_derived,
                     fast_map_shear=fast_map_shear,
@@ -891,6 +903,23 @@ def generate_result_maps(
                     ))
 
             rasmapper_types = [t for t in requested_types if t not in fast_results]
+            if rasmapper_types and resolved_accelerator == "gpu_strict":
+                reasons = "; ".join(
+                    f"{t} ({map_result.fast_map_skipped.get(t, 'not mapped by fast-map')})"
+                    for t in rasmapper_types
+                )
+                raise AcceleratorUnavailableError(
+                    "RAS2CNG_ACCELERATOR=gpu_strict cannot fall back to CPU-only RAS Mapper; "
+                    f"unmapped products: {reasons}"
+                )
+            if rasmapper_types and not fast_results:
+                from ras2cng.accelerator import cpu_fallback_selection
+
+                map_result.accelerator = cpu_fallback_selection(
+                    resolved_accelerator,
+                    target="rasmapper",
+                    reason="plan mapped by CPU-only RAS Mapper",
+                ).to_manifest_dict()
             if native_only and rasmapper_types:
                 reasons = "; ".join(
                     f"{t} ({map_result.fast_map_skipped.get(t, 'not mapped by fast-map')})"

@@ -194,28 +194,31 @@ def import_rasprocess_stored_maps(
             target = plan_archive / f"{map_key}-{_slug(profile)}.cog.tif"
             if target.exists() and not overwrite:
                 raise FileExistsError(f"Stored Map COG already exists: {target}")
-            shutil.copy2(source, target)
+            from ras2cng.cog import atomic_output
+
             layer_id = f"result-{plan_id}-{map_key.replace('_', '-')}-{_slug(profile)}"
-            package_maplibre_stored_map(
-                target,
-                viewer_dir,
-                plan=plan_id,
-                map_type="WSE" if map_key == "wse" else map_spec.display_name,
-                name=f"{map_spec.display_name} ({profile}) - RASMapper Stored Map",
-                profile=profile,
-                geometry=geometry_id,
-                layer_id=layer_id,
-                source_cog=f"../archive/stored-maps/{plan_id}/{target.name}",
-                units=map_spec.units,
-                visible=False,
-                domain_policy=domain_policy,
-                max_zoom=max_zoom,
-                scratch_dir=(Path(scratch_dir) / plan_id / map_key)
-                if scratch_dir
-                else None,
-                overwrite=overwrite,
-                accelerator=accelerator,
-            )
+            with atomic_output(target) as staged:
+                shutil.copy2(source, staged)
+                package_maplibre_stored_map(
+                    staged,
+                    viewer_dir,
+                    plan=plan_id,
+                    map_type="WSE" if map_key == "wse" else map_spec.display_name,
+                    name=f"{map_spec.display_name} ({profile}) - RASMapper Stored Map",
+                    profile=profile,
+                    geometry=geometry_id,
+                    layer_id=layer_id,
+                    source_cog=f"../archive/stored-maps/{plan_id}/{target.name}",
+                    units=map_spec.units,
+                    visible=False,
+                    domain_policy=domain_policy,
+                    max_zoom=max_zoom,
+                    scratch_dir=(Path(scratch_dir) / plan_id / map_key)
+                    if scratch_dir
+                    else None,
+                    overwrite=overwrite,
+                    accelerator=accelerator,
+                )
             raster_records.append(
                 {
                     "type": map_key,

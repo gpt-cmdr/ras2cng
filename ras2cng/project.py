@@ -942,7 +942,7 @@ def archive_project(
                         creation_options=TERRAIN_CREATION_OPTIONS,
                         accelerator=resolved_accelerator,
                     )
-                    accelerator_stages["terrain_cog"] = {
+                    accelerator_stages[f"terrain_cog:{cog_path.name}"] = {
                         "requested": resolved_accelerator,
                         "active": report.accelerator,
                         "adapter": report.gpu_adapter,
@@ -1400,7 +1400,7 @@ def archive_project(
                         creation_options=TERRAIN_CREATION_OPTIONS,
                         accelerator=resolved_accelerator,
                     )
-                    accelerator_stages["consolidate_terrain"] = {
+                    accelerator_stages[f"consolidate_terrain:{cog_path.name}"] = {
                         "requested": resolved_accelerator,
                         "active": report.accelerator,
                         "adapter": report.gpu_adapter,
@@ -1413,7 +1413,7 @@ def archive_project(
                         else {}
                     )
                     if provenance.get("accelerator"):
-                        accelerator_stages["terrain_merge"] = provenance["accelerator"]
+                        accelerator_stages[f"terrain_merge:{terrain_source_name}"] = provenance["accelerator"]
                     resolution = provenance.get("resolution") or {}
                     manifest.add_terrain_entry(ManifestTerrainEntry(
                         source_file=terrain_source_name,

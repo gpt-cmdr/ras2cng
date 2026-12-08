@@ -190,6 +190,7 @@ def reproject_path(
 
     src, dst = Path(src), Path(dst)
     choice = resolve_reproject_engine(engine)
+    resolved_accel = resolve_accelerator(accelerator)
     with rasterio.open(src) as source:
         if source.crs is None:
             raise ValueError(f"{src.name} has no CRS; it cannot be reprojected")
@@ -206,15 +207,20 @@ def reproject_path(
         except AcceleratorUnavailableError:
             raise
         except Exception as exc:
+            dst.unlink(missing_ok=True)
+            if resolved_accel == "gpu_strict":
+                raise AcceleratorUnavailableError(
+                    f"RAS2CNG_ACCELERATOR=gpu_strict: terrio.warp failed for {src.name} "
+                    f"({exc}); refusing CPU-only rasterio fallback"
+                ) from exc
             if choice == TERRIO:
                 raise
-            dst.unlink(missing_ok=True)
             warnings.warn(
                 f"terrio could not reproject {src.name} ({exc}); using rasterio",
                 RuntimeWarning,
                 stacklevel=2,
             )
-    elif resolve_accelerator(accelerator) == "gpu_strict":
+    elif resolved_accel == "gpu_strict":
         raise AcceleratorUnavailableError(
             "RAS2CNG_ACCELERATOR=gpu_strict requested for raster reprojection, "
             "but streaming GPU-capable terrio.warp is not available"

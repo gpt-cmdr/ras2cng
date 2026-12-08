@@ -354,6 +354,61 @@ def select_accelerator(
     )
 
 
+def cpu_fallback_selection(
+    requested: Optional[str] = None,
+    *,
+    target: str = "cpu",
+    reason: str,
+    max_memory_mib: Optional[float] = None,
+) -> AcceleratorSelection:
+    """Build a CPU :class:`AcceleratorSelection` for a CPU-only backend.
+
+    Under ``gpu_strict``, raises :class:`AcceleratorUnavailableError(reason)`
+    instead of falling back silently.  Under ``cpu``, leaves
+    ``fallback_reason=None``; under ``auto`` or ``gpu``, records ``reason``.
+    """
+    req = resolve_accelerator(requested)
+    budget = uma_memory_budget_mib(max_memory_mib)
+    if req == GPU_STRICT:
+        raise AcceleratorUnavailableError(f"{ACCELERATOR_ENV}=gpu_strict: {reason}")
+    return AcceleratorSelection(
+        requested=req,
+        active=CPU,
+        target=target,
+        max_memory_mib=budget,
+        fallback_reason=None if req == CPU else reason,
+    )
+
+
+def demote_to_cpu(
+    selection: AcceleratorSelection,
+    reason: str,
+) -> AcceleratorSelection:
+    """Return a CPU copy of ``selection`` with an operation-level fallback reason."""
+    return AcceleratorSelection(
+        requested=selection.requested,
+        active=CPU,
+        target=selection.target,
+        max_memory_mib=selection.max_memory_mib,
+        fallback_reason=reason if selection.requested != CPU else None,
+    )
+
+
+def effective_selection_for_kwargs(
+    selection: AcceleratorSelection,
+    gpu_kwargs: Mapping[str, Any],
+    *,
+    op_name: str,
+) -> AcceleratorSelection:
+    """Demote ``selection`` to CPU if GPU was active but no GPU kwargs applied."""
+    if selection.use_gpu and not gpu_kwargs:
+        return demote_to_cpu(
+            selection,
+            f"installed {op_name} does not accept GPU kwargs",
+        )
+    return selection
+
+
 def _callable_accepts(function: Any, name: str) -> bool:
     """True when ``function`` accepts keyword parameter ``name``."""
     if function is None:

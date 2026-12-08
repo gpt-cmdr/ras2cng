@@ -418,12 +418,17 @@ def _render_fused(
             **gpu_kw,
         )
     if provenance is not None:
+        from ras2cng.accelerator import effective_selection_for_kwargs
+
         used_gpu = bool(gpu_kw)
+        effective = effective_selection_for_kwargs(
+            selection, gpu_kw, op_name=getattr(fused_fn, "__name__", "terrio.raster_tiles")
+        )
         provenance.update(
             path="fused-gpu" if used_gpu else "fused-cpu",
             intermediate_tifs=0,
             overview_resampling=overview_resampling(kind),
-            accelerator=selection.to_viewer_dict(),
+            accelerator=effective.to_viewer_dict(),
         )
 
 
@@ -492,12 +497,17 @@ def _render_streaming(
             web.write(str(staged), driver="PMTiles", options=_pmtiles_options(max_zoom, kind, name))
         del web
     if provenance is not None:
+        from ras2cng.accelerator import effective_selection_for_kwargs
+
         used_gpu = bool(dem_gpu_kw or warp_gpu_kw)
+        effective = effective_selection_for_kwargs(
+            selection, dem_gpu_kw or warp_gpu_kw, op_name="terrio.dem/terrio.warp"
+        )
         provenance.update(
             path="streaming-gpu" if used_gpu else "streaming-cpu",
             intermediate_tifs=intermediate_count,
             overview_resampling=overview_resampling(kind),
-            accelerator=selection.to_viewer_dict(),
+            accelerator=effective.to_viewer_dict(),
         )
 
 
@@ -552,10 +562,15 @@ def _render_in_memory(
     with atomic_output(Path(output), suffix=".pmtiles") as staged:
         web.write(str(staged), driver="PMTiles", options=_pmtiles_options(max_zoom, kind, name))
     if provenance is not None:
+        from ras2cng.accelerator import effective_selection_for_kwargs
+
         used_gpu = bool(dem_gpu_kw or warp_gpu_kw)
+        effective = effective_selection_for_kwargs(
+            selection, dem_gpu_kw or warp_gpu_kw, op_name="terrio.dem/terrio.warp"
+        )
         provenance.update(
             path="in-memory-gpu" if used_gpu else "in-memory",
             intermediate_tifs=0,
             overview_resampling=overview_resampling(kind),
-            accelerator=selection.to_viewer_dict(),
+            accelerator=effective.to_viewer_dict(),
         )

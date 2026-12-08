@@ -1526,12 +1526,11 @@ class _TerrioDeclined(RuntimeError):
 
 
 def _gate_single_pass_rio(path: Path) -> None:
-    """Enforce ``rio_cogeo.cog_validate(...)[0]`` as the hard acceptance gate."""
+    """Enforce a completed ``rio_cogeo.cog_validate(...)[0]`` acceptance gate."""
     validation = validate_cog(path, require_mask=True, require_rio_cogeo=True)
-    if not validation.valid:
-        raise _TerrioReportMismatch(
-            f"rio-cogeo rejected single-pass COG: {'; '.join(validation.errors)}"
-        )
+    if not validation.valid or not validation.layout_checked:
+        detail = "; ".join(validation.errors) if validation.errors else "rio-cogeo layout check did not complete"
+        raise _TerrioReportMismatch(f"rio-cogeo rejected single-pass COG: {detail}")
 
 
 def _terrio_cog_with_report(
@@ -1679,87 +1678,100 @@ def adopt_area_matched_cog(
     destination = Path(destination)
     expected_method = "area_matched_mode" if categorical else "area_matched_mean"
 
-    with rasterio.open(source_path) as source:
-        factors = overview_factors(source.width, source.height, blocksize=blocksize)
-        floating_point = np.dtype(source.dtypes[0]).kind == "f"
-        tags = dict(source.tags())
-        img_struct = dict(source.tags(ns="IMAGE_STRUCTURE"))
-        actual_overviews = list(source.overviews(1)) if source.count >= 1 else []
-        block_shapes = list(source.block_shapes) if source.count >= 1 else []
+    def _validate_candidate(candidate: Path) -> OverviewReport | None:
+        with rasterio.open(candidate) as source:
+            factors = overview_factors(source.width, source.height, blocksize=blocksize)
+            floating_point = np.dtype(source.dtypes[0]).kind == "f"
+            tags = dict(source.tags())
+            img_struct = dict(source.tags(ns="IMAGE_STRUCTURE"))
+            actual_overviews = list(source.overviews(1)) if source.count >= 1 else []
+            block_shapes = list(source.block_shapes) if source.count >= 1 else []
 
-    explicit_lerc = lerc_max_z_error is not _USE_DEFAULT_LERC
-    expected_compress, expected_tolerance = resolve_compression(
-        compress,
-        lerc_max_z_error=DEFAULT_LERC_MAX_Z_ERROR if not explicit_lerc else lerc_max_z_error,
-        categorical=categorical,
-        floating_point=floating_point,
-        explicit=explicit_lerc,
-    )
+        explicit_lerc = lerc_max_z_error is not _USE_DEFAULT_LERC
+        expected_compress, expected_tolerance = resolve_compression(
+            compress,
+            lerc_max_z_error=DEFAULT_LERC_MAX_Z_ERROR if not explicit_lerc else lerc_max_z_error,
+            categorical=categorical,
+            floating_point=floating_point,
+            explicit=explicit_lerc,
+        )
 
-    # Verify overview provenance matches area-matched policy.
-    if factors:
-        if tags.get("overview_method") != expected_method:
-            return None
-        if actual_overviews != factors:
-            return None
-    elif tags.get("overview_method") not in {None, "none", expected_method}:
-        return None
-
-    # Verify tiling and compression compatibility.
-    if block_shapes and factors:
-        bh, bw = block_shapes[0]
-        if bh != blocksize or bw != blocksize:
-            return None
-    actual_compress = (tags.get("compression") or img_struct.get("COMPRESSION") or "").upper()
-    if actual_compress and actual_compress != expected_compress.upper():
-        return None
-    if expected_tolerance is not None:
-        raw_tol = tags.get("compression_max_z_error")
-        if raw_tol is None:
-            return None
-        try:
-            if not math.isclose(float(raw_tol), expected_tolerance, rel_tol=1e-6, abs_tol=1e-9):
+        # Verify overview provenance matches area-matched policy.
+        if factors:
+            if tags.get("overview_method") != expected_method:
                 return None
-        except ValueError:
+            if actual_overviews != factors:
+                return None
+        elif tags.get("overview_method") not in {None, "none", expected_method}:
             return None
-    elif tags.get("compression_lossy", "").lower() == "true":
-        return None
 
-    # Hard acceptance gate: rio_cogeo.cog_validate(...)[0] + mask + CRS.
-    validation = validate_cog(source_path, require_mask=True, require_rio_cogeo=True)
-    if not validation.valid or not validation.layout_checked:
-        return None
+        # Verify tiling and compression compatibility even when no overviews are needed.
+        if block_shapes:
+            bh, bw = block_shapes[0]
+            if bh != blocksize or bw != blocksize:
+                return None
+        actual_compress = (tags.get("compression") or img_struct.get("COMPRESSION") or "").upper()
+        if actual_compress and actual_compress != expected_compress.upper():
+            return None
+        if expected_tolerance is not None:
+            raw_tol = tags.get("compression_max_z_error")
+            if raw_tol is None:
+                return None
+            try:
+                if not math.isclose(float(raw_tol), expected_tolerance, rel_tol=1e-6, abs_tol=1e-9):
+                    return None
+            except ValueError:
+                return None
+        elif tags.get("compression_lossy", "").lower() == "true":
+            return None
 
-    ratios: list[float] = []
-    if tags.get("overview_area_ratios"):
-        try:
-            ratios = [float(item) for item in tags["overview_area_ratios"].split(",") if item]
-        except ValueError:
-            ratios = []
-    base_valid = 0
-    if tags.get("overview_base_valid_pixels"):
-        try:
-            base_valid = int(tags["overview_base_valid_pixels"])
-        except ValueError:
-            base_valid = 0
+        # Hard acceptance gate: rio_cogeo.cog_validate(...)[0] + mask + CRS.
+        validation = validate_cog(candidate, require_mask=True, require_rio_cogeo=True)
+        if not validation.valid or not validation.layout_checked:
+            return None
 
-    if source_path.resolve() != destination.resolve():
+        ratios: list[float] = []
+        if tags.get("overview_area_ratios"):
+            try:
+                ratios = [float(item) for item in tags["overview_area_ratios"].split(",") if item]
+            except ValueError:
+                ratios = []
+        base_valid = 0
+        if tags.get("overview_base_valid_pixels"):
+            try:
+                base_valid = int(tags["overview_base_valid_pixels"])
+            except ValueError:
+                base_valid = 0
+
+        return OverviewReport(
+            method=expected_method if factors else "none",
+            factors=list(factors),
+            base_valid_pixels=base_valid,
+            area_ratios=ratios,
+            compression=expected_compress,
+            lossy_max_z_error=expected_tolerance,
+            engine=engine_label,
+            ratio_source="single-pass",
+            accelerator=accelerator,
+            gpu_adapter=gpu_adapter,
+            gpu_backend=gpu_backend,
+        )
+
+    if source_path.resolve() == destination.resolve():
+        return _validate_candidate(source_path)
+
+    class _AdoptRejected(Exception):
+        pass
+
+    try:
         with atomic_output(destination) as staged:
             shutil.copy2(source_path, staged)
-
-    return OverviewReport(
-        method=expected_method if factors else "none",
-        factors=list(factors),
-        base_valid_pixels=base_valid,
-        area_ratios=ratios,
-        compression=expected_compress,
-        lossy_max_z_error=expected_tolerance,
-        engine=engine_label,
-        ratio_source="single-pass",
-        accelerator=accelerator,
-        gpu_adapter=gpu_adapter,
-        gpu_backend=gpu_backend,
-    )
+            report = _validate_candidate(staged)
+            if report is None:
+                raise _AdoptRejected()
+    except _AdoptRejected:
+        return None
+    return report
 
 
 def area_matched_cog(
@@ -1872,6 +1884,11 @@ def area_matched_cog(
         except AcceleratorUnavailableError:
             raise
         except Exception as error:
+            if resolve_accelerator(accelerator) == "gpu_strict":
+                raise AcceleratorUnavailableError(
+                    f"RAS2CNG_ACCELERATOR=gpu_strict: terrio COG writer failed for "
+                    f"{destination.name} ({error}); refusing CPU-only GDAL fallback"
+                ) from error
             if cog_engine() == "terrio":
                 raise
             # The GDAL path below writes the same artifact; say why it ran.
@@ -1883,6 +1900,11 @@ def area_matched_cog(
             native = None
         if native is not None:
             return native
+        if resolve_accelerator(accelerator) == "gpu_strict":
+            raise AcceleratorUnavailableError(
+                f"RAS2CNG_ACCELERATOR=gpu_strict: terrio COG writer declined {destination.name}; "
+                "refusing CPU-only GDAL fallback"
+            )
 
     with tempfile.TemporaryDirectory(
         prefix="ras2cng-cog-",

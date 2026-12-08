@@ -426,7 +426,7 @@ def generate_pmtiles(
     accelerator: Optional[str] = typer.Option(
         None,
         "--accelerator",
-        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+        help="Execution backend for GeoTIFF inputs only: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
     ),
 ):
     """Generate PMTiles from GeoParquet, GeoTIFF, or HDF mesh cells."""
@@ -435,6 +435,10 @@ def generate_pmtiles(
 
     console.print(f"[bold blue]Generating PMTiles:[/bold blue] {input_file}")
     try:
+        if accelerator is not None and input_file.suffix.lower() not in {".tif", ".tiff"}:
+            raise ValueError(
+                f"--accelerator applies to GeoTIFF inputs only (got {input_file.name})"
+            )
         mesh_options = {}
         if mesh is not None:
             mesh_options["mesh_names"] = mesh

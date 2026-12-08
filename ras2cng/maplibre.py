@@ -1180,29 +1180,21 @@ def _render_raster_pmtiles(
             )
         return selected_max_zoom
 
-    from ras2cng.accelerator import (
-        AcceleratorUnavailableError,
-        resolve_accelerator,
-        select_accelerator,
-    )
+    from ras2cng.accelerator import cpu_fallback_selection
 
-    resolved_accel = resolve_accelerator(accelerator)
-    if resolved_accel == "gpu_strict":
-        raise AcceleratorUnavailableError(
+    gdal_selection = cpu_fallback_selection(
+        accelerator,
+        target="gdal",
+        reason=(
             "GDAL raster PMTiles backend has no GPU support; "
             "use RAS2CNG_RASTER_TILER=terrio with a GPU-capable terrio build."
-        )
+        ),
+    )
     if provenance is not None:
-        selection = select_accelerator(
-            "cpu" if resolved_accel == "cpu" else resolved_accel,
-            target="terrio",
-        )
-        viewer_accel = selection.to_viewer_dict()
-        viewer_accel["active"] = "cpu"
         provenance.update(
             path="gdal",
             overview_resampling="AVERAGE",
-            accelerator=viewer_accel,
+            accelerator=gdal_selection.to_viewer_dict(),
         )
 
     if hillshade:
