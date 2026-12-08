@@ -2701,6 +2701,21 @@ instead, and <code>sourceProj4</code> remains the authoritative field for the br
 <td><code>auto</code>: terrio where it reproduces the GDAL path; <code>terrio</code>: require it; <code>gdal</code>: never use it</td>
 </tr>
 <tr>
+<td><code>RAS2CNG_ACCELERATOR</code></td>
+<td><code>cpu</code></td>
+<td>Execution backend: <code>cpu</code> (default, no GPU init), <code>auto</code>, <code>gpu</code> (warn + CPU fallback), or <code>gpu_strict</code> (error if unavailable); CLI <code>--accelerator</code></td>
+</tr>
+<tr>
+<td><code>RAS2CNG_TERRIO_MAX_MEMORY_MIB</code></td>
+<td>unset</td>
+<td>Streaming chunk / UMA GPU memory budget in MiB (shared by <code>terrio</code> and UMA <code>fast-map</code> sessions)</td>
+</tr>
+<tr>
+<td><code>RAS2CNG_FAST_MAP_PLAN_BUNDLE</code></td>
+<td><code>auto</code></td>
+<td>Use <code>fast-map</code> single-pass <code>plan-bundle/1</code> when advertised by the engine (<code>0</code>/<code>off</code> disables)</td>
+</tr>
+<tr>
 <td><code>RAS2CNG_TIPPECANOE_BOUNDED</code></td>
 <td>unset</td>
 <td>cap vector tile size on every tileset</td>
@@ -2732,7 +2747,7 @@ indistinguishable from the fix having worked.</p>
     <span class="md-icon" title="Last update">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
     </span>
-    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="October 31, 2026 21:01:09 UTC">October 31, 2026</span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 8, 2026 00:14:41 UTC">December 8, 2026</span>
   </span>
 
     
