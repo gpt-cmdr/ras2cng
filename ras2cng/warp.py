@@ -201,13 +201,15 @@ def reproject_path(
             "path (the CLB terrio build; see the Engine installs notes)"
         )
     if choice in (AUTO, TERRIO) and terrio_warp_supported():
+        from ras2cng.cog import atomic_output
+
         try:
-            _reproject_terrio(src, dst, dst_crs, resampling, accelerator=accelerator)
+            with atomic_output(dst, suffix=dst.suffix or ".tif") as staged:
+                _reproject_terrio(src, staged, dst_crs, resampling, accelerator=accelerator)
             return TERRIO
         except AcceleratorUnavailableError:
             raise
         except Exception as exc:
-            dst.unlink(missing_ok=True)
             if resolved_accel == "gpu_strict":
                 raise AcceleratorUnavailableError(
                     f"RAS2CNG_ACCELERATOR=gpu_strict: terrio.warp failed for {src.name} "

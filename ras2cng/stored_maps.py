@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -197,28 +198,41 @@ def import_rasprocess_stored_maps(
             from ras2cng.cog import atomic_output
 
             layer_id = f"result-{plan_id}-{map_key.replace('_', '-')}-{_slug(profile)}"
-            with atomic_output(target) as staged:
-                shutil.copy2(source, staged)
-                package_maplibre_stored_map(
-                    staged,
-                    viewer_dir,
-                    plan=plan_id,
-                    map_type="WSE" if map_key == "wse" else map_spec.display_name,
-                    name=f"{map_spec.display_name} ({profile}) - RASMapper Stored Map",
-                    profile=profile,
-                    geometry=geometry_id,
-                    layer_id=layer_id,
-                    source_cog=f"../archive/stored-maps/{plan_id}/{target.name}",
-                    units=map_spec.units,
-                    visible=False,
-                    domain_policy=domain_policy,
-                    max_zoom=max_zoom,
-                    scratch_dir=(Path(scratch_dir) / plan_id / map_key)
-                    if scratch_dir
-                    else None,
-                    overwrite=overwrite,
-                    accelerator=accelerator,
-                )
+            pmtiles_path = viewer_dir / "tiles" / f"{layer_id}.pmtiles"
+            pmtiles_backup: Path | None = None
+            if overwrite and pmtiles_path.is_file():
+                pmtiles_backup = pmtiles_path.with_suffix(".pmtiles.bak")
+                shutil.copy2(pmtiles_path, pmtiles_backup)
+            try:
+                with atomic_output(target) as staged:
+                    shutil.copy2(source, staged)
+                    package_maplibre_stored_map(
+                        staged,
+                        viewer_dir,
+                        plan=plan_id,
+                        map_type="WSE" if map_key == "wse" else map_spec.display_name,
+                        name=f"{map_spec.display_name} ({profile}) - RASMapper Stored Map",
+                        profile=profile,
+                        geometry=geometry_id,
+                        layer_id=layer_id,
+                        source_cog=f"../archive/stored-maps/{plan_id}/{target.name}",
+                        units=map_spec.units,
+                        visible=False,
+                        domain_policy=domain_policy,
+                        max_zoom=max_zoom,
+                        scratch_dir=(Path(scratch_dir) / plan_id / map_key)
+                        if scratch_dir
+                        else None,
+                        overwrite=overwrite,
+                        accelerator=accelerator,
+                    )
+            except Exception:
+                if pmtiles_backup is not None and pmtiles_backup.is_file():
+                    os.replace(pmtiles_backup, pmtiles_path)
+                raise
+            finally:
+                if pmtiles_backup is not None:
+                    pmtiles_backup.unlink(missing_ok=True)
             raster_records.append(
                 {
                     "type": map_key,

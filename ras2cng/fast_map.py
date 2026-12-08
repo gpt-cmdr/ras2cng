@@ -3901,11 +3901,30 @@ def map_plan_bundle(
                 raise RuntimeError(f"fast-map plan-bundle reported no {name} product")
             validated_moves.append((name, Path(source), output_dir / target_names[name], is_cog))
 
-        for name, source_path, target, is_cog in validated_moves:
-            os.replace(source_path, target)
-            result[name] = [target]
-            if is_cog:
-                direct_cogs.append(name)
+        # Commit staged products with rollback of any pre-existing targets if a
+        # later os.replace fails (e.g. a locked file on Windows).
+        backups: list[tuple[Path, Path | None]] = []
+        try:
+            for name, source_path, target, is_cog in validated_moves:
+                backup: Path | None = None
+                if target.exists():
+                    backup = work / f".backup-{target.name}"
+                    shutil.copy2(target, backup)
+                os.replace(source_path, target)
+                backups.append((target, backup))
+                result[name] = [target]
+                if is_cog:
+                    direct_cogs.append(name)
+        except Exception:
+            for target, backup in reversed(backups):
+                try:
+                    if backup is not None and backup.is_file():
+                        os.replace(backup, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
         result.direct_cog_types = tuple(direct_cogs)
         details = {

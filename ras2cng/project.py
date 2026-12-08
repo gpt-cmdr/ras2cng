@@ -687,6 +687,7 @@ def archive_project(
     )
 
     resolved_accelerator = resolve_accelerator(accelerator)
+    memory_budget = uma_memory_budget_mib()
 
     from ras2cng.archive_direct import (
         DirectArchiveRequired,
@@ -942,12 +943,15 @@ def archive_project(
                         creation_options=TERRAIN_CREATION_OPTIONS,
                         accelerator=resolved_accelerator,
                     )
-                    accelerator_stages[f"terrain_cog:{cog_path.name}"] = {
+                    stage_entry: dict[str, object] = {
                         "requested": resolved_accelerator,
                         "active": report.accelerator,
                         "adapter": report.gpu_adapter,
                         "backend": report.gpu_backend,
                     }
+                    if report.accelerator_fallback_reason:
+                        stage_entry["fallback_reason"] = report.accelerator_fallback_reason
+                    accelerator_stages[f"terrain_cog:{cog_path.relative_to(output_dir).as_posix()}"] = stage_entry
                     terrain_crs = _tif_crs(tif)
                     manifest.add_terrain_entry(ManifestTerrainEntry(
                         source_file=_terrain_source_file(tif, project_dir),
@@ -1400,12 +1404,15 @@ def archive_project(
                         creation_options=TERRAIN_CREATION_OPTIONS,
                         accelerator=resolved_accelerator,
                     )
-                    accelerator_stages[f"consolidate_terrain:{cog_path.name}"] = {
+                    stage_entry = {
                         "requested": resolved_accelerator,
                         "active": report.accelerator,
                         "adapter": report.gpu_adapter,
                         "backend": report.gpu_backend,
                     }
+                    if report.accelerator_fallback_reason:
+                        stage_entry["fallback_reason"] = report.accelerator_fallback_reason
+                    accelerator_stages[f"consolidate_terrain:{cog_path.relative_to(output_dir).as_posix()}"] = stage_entry
                     terrain_crs = _tif_crs(consolidated_path)
                     provenance = (
                         json.loads(provenance_path.read_text(encoding="utf-8"))
@@ -1551,22 +1558,19 @@ def archive_project(
             if stage.get("accelerator") or stage.get("active")
         ]
         active = "gpu" if "gpu" in active_modes else "cpu"
-        adapter = next(
+        # Pick adapter and backend together from a single stage so summary fields
+        # never mix metadata from two different accelerator backends.
+        gpu_stage = next(
             (
-                stage.get("gpu_adapter") or stage.get("adapter")
+                stage
                 for stage in accelerator_stages.values()
-                if stage.get("gpu_adapter") or stage.get("adapter")
+                if (stage.get("accelerator") or stage.get("active")) == "gpu"
+                and (stage.get("gpu_adapter") or stage.get("adapter") or stage.get("gpu_backend") or stage.get("backend"))
             ),
             None,
         )
-        backend_name = next(
-            (
-                stage.get("gpu_backend") or stage.get("backend")
-                for stage in accelerator_stages.values()
-                if stage.get("gpu_backend") or stage.get("backend")
-            ),
-            None,
-        )
+        adapter = (gpu_stage.get("gpu_adapter") or gpu_stage.get("adapter")) if gpu_stage else None
+        backend_name = (gpu_stage.get("gpu_backend") or gpu_stage.get("backend")) if gpu_stage else None
         accel_record: dict[str, object] = {
             "requested": resolved_accelerator,
             "accelerator": active,
@@ -1575,9 +1579,8 @@ def archive_project(
             accel_record["gpu_adapter"] = adapter
         if backend_name:
             accel_record["gpu_backend"] = backend_name
-        budget = uma_memory_budget_mib()
-        if budget is not None:
-            accel_record["max_memory_mib"] = budget
+        if memory_budget is not None:
+            accel_record["max_memory_mib"] = memory_budget
         if accelerator_stages:
             accel_record["stages"] = accelerator_stages
         manifest.accelerator = accel_record

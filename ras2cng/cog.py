@@ -965,6 +965,7 @@ class OverviewReport:
     accelerator: str = "cpu"
     gpu_adapter: str | None = None
     gpu_backend: str | None = None
+    accelerator_fallback_reason: str | None = None
 
     def as_tags(self) -> dict[str, str]:
         tags = {
@@ -1447,6 +1448,7 @@ def _terrio_area_matched_cog(
         accelerator=selection.active,
         gpu_adapter=selection.gpu_adapter,
         gpu_backend=selection.gpu_backend,
+        accelerator_fallback_reason=selection.fallback_reason,
     )
     creation = {
         "COMPRESS": compress,
@@ -1678,7 +1680,7 @@ def adopt_area_matched_cog(
     destination = Path(destination)
     expected_method = "area_matched_mode" if categorical else "area_matched_mean"
 
-    def _validate_candidate(candidate: Path) -> OverviewReport | None:
+    def _check_metadata(candidate: Path) -> tuple[list[int], str, float | None, dict[str, str]] | None:
         with rasterio.open(candidate) as source:
             factors = overview_factors(source.width, source.height, blocksize=blocksize)
             floating_point = np.dtype(source.dtypes[0]).kind == "f"
@@ -1696,22 +1698,25 @@ def adopt_area_matched_cog(
             explicit=explicit_lerc,
         )
 
-        # Verify overview provenance matches area-matched policy.
+        # Compare actual overviews against expected factors even when factors is empty.
+        if actual_overviews != factors:
+            return None
         if factors:
             if tags.get("overview_method") != expected_method:
-                return None
-            if actual_overviews != factors:
                 return None
         elif tags.get("overview_method") not in {None, "none", expected_method}:
             return None
 
-        # Verify tiling and compression compatibility even when no overviews are needed.
+        # Verify tiling and structural TIFF compression (never trust default-domain tag alone).
         if block_shapes:
             bh, bw = block_shapes[0]
             if bh != blocksize or bw != blocksize:
                 return None
-        actual_compress = (tags.get("compression") or img_struct.get("COMPRESSION") or "").upper()
-        if actual_compress and actual_compress != expected_compress.upper():
+        struct_compress = (img_struct.get("COMPRESSION") or "").upper()
+        tag_compress = (tags.get("compression") or "").upper()
+        if not struct_compress or struct_compress != expected_compress.upper():
+            return None
+        if tag_compress and tag_compress != struct_compress:
             return None
         if expected_tolerance is not None:
             raw_tol = tags.get("compression_max_z_error")
@@ -1724,6 +1729,13 @@ def adopt_area_matched_cog(
                 return None
         elif tags.get("compression_lossy", "").lower() == "true":
             return None
+        return factors, expected_compress, expected_tolerance, tags
+
+    def _validate_candidate(candidate: Path) -> OverviewReport | None:
+        meta = _check_metadata(candidate)
+        if meta is None:
+            return None
+        factors, expected_compress, expected_tolerance, tags = meta
 
         # Hard acceptance gate: rio_cogeo.cog_validate(...)[0] + mask + CRS.
         validation = validate_cog(candidate, require_mask=True, require_rio_cogeo=True)
@@ -1759,6 +1771,10 @@ def adopt_area_matched_cog(
 
     if source_path.resolve() == destination.resolve():
         return _validate_candidate(source_path)
+
+    # Preflight metadata before copying to avoid staging incompatible large rasters.
+    if _check_metadata(source_path) is None:
+        return None
 
     class _AdoptRejected(Exception):
         pass
@@ -1816,7 +1832,8 @@ def area_matched_cog(
 
     source_path = Path(source_path)
     destination = Path(destination)
-    if adopt_existing:
+    resolved_accel = resolve_accelerator(accelerator)
+    if adopt_existing and resolved_accel != "gpu_strict":
         adopted = adopt_area_matched_cog(
             source_path,
             destination,
@@ -1855,16 +1872,16 @@ def area_matched_cog(
         predictor = None
 
     terrio = terrio_cog_writer() if factors else None
+    if terrio is None and resolved_accel == "gpu_strict":
+        raise AcceleratorUnavailableError(
+            "RAS2CNG_ACCELERATOR=gpu_strict requested for COG creation, but no GPU-capable "
+            "terrio COG writer is available (GDAL fallback is CPU-only)"
+        )
     if terrio is None and factors and cog_engine() == "terrio":
         raise RuntimeError(
             f"{COG_ENGINE_ENV}=terrio, but the installed terrio cannot write area-matched "
             "COGs (needs gpt-cmdr/terrio #9: Raster.write(metadata=, "
             "overview_resampling='area_matched'))."
-        )
-    if terrio is None and resolve_accelerator(accelerator) == "gpu_strict":
-        raise AcceleratorUnavailableError(
-            "RAS2CNG_ACCELERATOR=gpu_strict requested for COG creation, but no GPU-capable "
-            "terrio COG writer is available (GDAL fallback is CPU-only)"
         )
     if terrio is not None:
         try:
