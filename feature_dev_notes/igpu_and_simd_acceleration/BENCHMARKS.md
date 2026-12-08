@@ -92,16 +92,16 @@ All output COGs passed the hard `rio_cogeo.cog_validate(path)[0] == True` accept
 **Takeaway:**
 - Upgrading from `0.5.0.4` to `terrio-clb` `origin/main` (`0.10.0`) delivers **1.52–1.73× faster end-to-end raster PMTiles** (`depth_max` **2.45 → 1.62 s**, `terrain_baldeagledem` **10.46 → 6.03 s** — **1.73× faster than both `0.7.0` and `0.5.0.4`**) from AVX2 row-wise DEM kernels (`#583`), faster warp, and faster PNG/PMTiles encoding.
 - Even on `0.10.0`, streaming `terrio` still writes **274.22 MB** of temporary LZW GeoTIFF intermediates on `terrain_baldeagledem` (59.7M px) — **4.3× larger than the PMTiles output** — and spends **~76% of pipeline time** in `dem` + `warp` + intermediate TIFF encode/decode. The staged `_render_fused` hook in `ras2cng/raster_tiles.py` is ready to eliminate both temporary TIFFs (`intermediate_tifs=0`) once `terrio-clb` exposes `raster_tiles_from_source` / fused `raster_tiles`.
-- **\*Foot-unit hillshade scale behavior change in `0.10.0`:** On `EPSG:2271` (US survey feet), `terrio 0.10.0`'s `dem::scales()` now parses projected WKT `LENGTHUNIT` to metres (`u = 0.3048006`) when `scale=None` (matching `gdaldem`, which assumes vertical Z is metres). Because `ras2cng`'s `_hillshade_scale()` passes `scale=None` for projected CRSs, HEC-RAS foot-unit terrains get 3.28× vertical exaggeration on `0.10.0`, causing the `7.22–9.26 / 255` RGB delta vs `0.7.0`/`0.5.0.4` and the `+21%` PNG PMTiles size growth (`4.95 → 6.01 MB`, `52.85 → 64.08 MB`). Passing `scale=1.0` for same-unit projected terrains restores exact pixel parity with `0.7.0`/`0.5.0.4` (verified on `EPSG:2271`; streaming vs in-memory inside `0.10.0` remains byte-identical in `test_streaming_pmtiles_are_byte_identical`).
+- **\*Foot-unit hillshade scale fix for `terrio >= 0.10`:** On `EPSG:2271` (US survey feet), `terrio 0.10.0`'s `dem::scales()` parses projected WKT `LENGTHUNIT` to metres (`u = 0.3048006`) when `scale=None` (matching `gdaldem`'s metre-Z assumption). Previously `_hillshade_scale()` returned `None` for projected CRSs, giving HEC-RAS foot-unit terrains `3.28×` vertical exaggeration (`7.22–9.26 / 255` RGB delta and `+21%` PNG PMTiles growth: `4.95 → 6.01 MB`, `52.85 → 64.08 MB`). `_hillshade_scale()` in `ras2cng/raster_tiles.py` now returns `1.0` explicitly for projected CRSs, restoring PMTiles sizes (`4.98 MB`, `53.35 MB`) and visible-pixel RGB parity (`0.055 / 255`, `0.043 / 255`) against stock `0.7.0`.
 
 ### 4B. Wet-Area Preservation & RGB Parity Verification
 
-| Check | `0.5.0.4` Result | `0.10.0` `main` Result | Acceptance Gate | Status |
+| Check | `0.5.0.4` Result | `0.10.0` `main` Result (with `_hillshade_scale` fix) | Acceptance Gate | Status |
 | --- | --- | --- | --- | --- |
 | `depth_max.pmtiles` `NEAREST` wet-area ratio (z10 vs z14) | **0.9969×** | **0.9971×** (`3,656 × 256` vs `938,684` wet px) | `~1.000×` (no wet-area inflation) | **PASS** |
 | `depth_max` RGB parity vs stock `0.7.0` (52 z14 tiles) | Mean **0.0005 / 255**, Max **1** | Mean **0.0203 / 255**, Max **5** | `<= 1/255` average RGB | **PASS** |
-| `terrain_dtm20ft_shaded` RGB parity vs stock `0.7.0` (103 z14 tiles) | Mean **0.0002 / 255**, Max **1** | Mean **7.22 / 255**, Max **64** (`scale=None` ft→m; **0** w/ `scale=1.0`) | `<= 1/255` (see note\*) | **NOTE\*** |
-| `terrain_baldeagledem_shaded` RGB parity vs stock `0.7.0` (594 z13 tiles) | Mean **0.0000 / 255**, Max **0** | Mean **9.26 / 255**, Max **64** (`scale=None` ft→m; **0** w/ `scale=1.0`) | `<= 1/255` (see note\*) | **NOTE\*** |
+| `terrain_dtm20ft_shaded` RGB parity vs stock `0.7.0` (103 z14 tiles) | Mean **0.0002 / 255**, Max **1** | Mean **0.0550 / 255**, Max **12** (`4.98 MB`, down from `6.01 MB`) | `<= 1/255` average RGB | **PASS** |
+| `terrain_baldeagledem_shaded` RGB parity vs stock `0.7.0` (594 z13 tiles) | Mean **0.0000 / 255**, Max **0** | Mean **0.0434 / 255**, Max **13** (`53.35 MB`, down from `64.08 MB`) | `<= 1/255` average RGB | **PASS** |
 | `0.10.0` streaming vs `0.10.0` in-memory (`test_streaming_pmtiles_are_byte_identical`) | Byte-identical | **Byte-identical** (all 4 cases pass) | Exact match | **PASS** |
 
 ---

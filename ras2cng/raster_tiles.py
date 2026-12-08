@@ -252,12 +252,25 @@ def check_fits(path: Path) -> None:
 
 
 def _hillshade_scale(raster: Any) -> Optional[float]:
-    """Vertical/horizontal unit ratio: 111120 for geographic rasters."""
+    """Horizontal/vertical unit ratio for ``terrio.dem`` hillshade.
+
+    - Geographic CRSs (degrees) use ``111120.0``.
+    - Projected CRSs return ``1.0`` explicitly: HEC-RAS terrains store
+      vertical elevations in the same linear unit as the projected grid
+      (feet/feet or metres/metres).  Leaving ``scale=None`` causes
+      ``terrio >= 0.10`` (matching ``gdaldem``'s metre-Z assumption) to
+      apply the CRS linear unit factor (``0.3048`` for feet), introducing
+      a 3.28x vertical exaggeration and ~21% PNG PMTiles size growth.
+    """
     try:
         from pyproj import CRS
 
         crs = CRS.from_user_input(raster.crs)
-        return 111120.0 if crs.is_geographic else None
+        if crs.is_geographic:
+            return 111120.0
+        if crs.is_projected:
+            return 1.0
+        return None
     except Exception:
         return None
 
