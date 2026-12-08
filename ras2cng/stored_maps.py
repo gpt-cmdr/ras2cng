@@ -133,6 +133,7 @@ def import_rasprocess_stored_maps(
     max_zoom: int | None = 16,
     require_all: bool = True,
     overwrite: bool = False,
+    accelerator: str | None = None,
 ) -> StoredMapImportSummary:
     """Import all completed-plan Stored Maps from a RasProcess output tree."""
 
@@ -213,6 +214,7 @@ def import_rasprocess_stored_maps(
                 if scratch_dir
                 else None,
                 overwrite=overwrite,
+                accelerator=accelerator,
             )
             raster_records.append(
                 {

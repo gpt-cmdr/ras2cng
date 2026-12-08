@@ -267,6 +267,9 @@ instead, and `sourceProj4` remains the authoritative field for the browser.
 | `RAS2CNG_COG_PREDICTOR` | `YES` | predictor for lossless float output |
 | `RAS2CNG_AREA_MATCHED_MAX_PIXELS` | `400000000` | ceiling above which overviews fall back to GDAL resampling |
 | `RAS2CNG_COG_ENGINE` | `auto` | `auto`: terrio where it reproduces the GDAL path; `terrio`: require it; `gdal`: never use it |
+| `RAS2CNG_ACCELERATOR` | `cpu` | Execution backend: `cpu` (default, no GPU init), `auto`, `gpu` (warn + CPU fallback), or `gpu_strict` (error if unavailable); CLI `--accelerator` |
+| `RAS2CNG_TERRIO_MAX_MEMORY_MIB` | unset | Streaming chunk / UMA GPU memory budget in MiB (shared by `terrio` and UMA `fast-map` sessions) |
+| `RAS2CNG_FAST_MAP_PLAN_BUNDLE` | `auto` | Use `fast-map` single-pass `plan-bundle/1` when advertised by the engine (`0`/`off` disables) |
 | `RAS2CNG_TIPPECANOE_BOUNDED` | unset | cap vector tile size on every tileset |
 
 Rasters that exceed the pixel ceiling fall back to GDAL resampling and **record

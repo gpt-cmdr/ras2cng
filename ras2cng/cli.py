@@ -132,6 +132,11 @@ def archive_command(
             "layers (never mesh cells/faces), e.g. 0.1. Default: off (the archive is the data of record)"
         ),
     ),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Archive a HEC-RAS project to consolidated GeoParquet files.
 
@@ -159,29 +164,32 @@ def archive_command(
             raise typer.Exit(2)
 
     try:
-        archive_project(
-            project,
-            output,
-            archive_engine=archive_engine,
-            include_results=results,
-            include_terrain=terrain,
-            include_plan_geometry=plan_geometry,
-            plans=plans_list,
-            result_variables=result_variables_list,
-            results_layout=results_layout,
-            results_geometry=results_geometry,
-            include_auxiliary_results=auxiliary_results,
-            skip_errors=skip_errors,
-            sort=not no_sort,
-            map_results=map_results,
-            consolidate_terrain=consolidate_terrain,
-            terrain_target_resolutions=terrain_targets or None,
-            render_mode=render_mode,
-            ras_version=ras_version,
-            rasprocess_path=rasprocess,
-            crs=crs,
-            simplify_tolerance_ft=simplify_tolerance or None,
-        )
+        from ras2cng.accelerator import accelerator_options
+
+        with accelerator_options(accelerator):
+            archive_project(
+                project,
+                output,
+                archive_engine=archive_engine,
+                include_results=results,
+                include_terrain=terrain,
+                include_plan_geometry=plan_geometry,
+                plans=plans_list,
+                result_variables=result_variables_list,
+                results_layout=results_layout,
+                results_geometry=results_geometry,
+                include_auxiliary_results=auxiliary_results,
+                skip_errors=skip_errors,
+                sort=not no_sort,
+                map_results=map_results,
+                consolidate_terrain=consolidate_terrain,
+                terrain_target_resolutions=terrain_targets or None,
+                render_mode=render_mode,
+                ras_version=ras_version,
+                rasprocess_path=rasprocess,
+                crs=crs,
+                simplify_tolerance_ft=simplify_tolerance or None,
+            )
     except Exception as e:
         Console().print(f"[red]ERROR:[/red] {e}")
         raise typer.Exit(1)
@@ -415,6 +423,11 @@ def generate_pmtiles(
         "--feature-ids/--no-feature-ids",
         help="Keep MVT feature IDs in freestiler tiles (default: RAS2CNG_VECTOR_TILE_IDS, else off)",
     ),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Generate PMTiles from GeoParquet, GeoTIFF, or HDF mesh cells."""
 
@@ -429,9 +442,10 @@ def generate_pmtiles(
             mesh_options["source_crs"] = source_crs
         if threads is not None:
             mesh_options["threads"] = threads
+        from ras2cng.accelerator import accelerator_options
         from ras2cng.vector_tiles import vector_tile_options
 
-        with vector_tile_options(feature_ids=feature_ids):
+        with vector_tile_options(feature_ids=feature_ids), accelerator_options(accelerator):
             generate_pmtiles_from_input(
                 input_file,
                 output,
@@ -652,6 +666,11 @@ def maplibre_terrain_command(
         "--hillshade/--no-hillshade",
         help="Shade the terrain display tiles with a terrio hillshade (needs terrio)",
     ),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Publish a RAS-styled, queryable terrain layer into an existing viewer.
 
@@ -660,22 +679,24 @@ def maplibre_terrain_command(
     selects terrio, gdal or auto.
     """
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.maplibre import package_maplibre_terrain
 
     try:
-        summary = package_maplibre_terrain(
-            cog_path,
-            viewer_dir,
-            name=name,
-            layer_id=layer_id,
-            source_cog=source_cog,
-            units=units,
-            visible=visible,
-            max_zoom=max_zoom,
-            scratch_dir=scratch_dir,
-            overwrite=overwrite,
-            hillshade=hillshade,
-        )
+        with accelerator_options(accelerator):
+            summary = package_maplibre_terrain(
+                cog_path,
+                viewer_dir,
+                name=name,
+                layer_id=layer_id,
+                source_cog=source_cog,
+                units=units,
+                visible=visible,
+                max_zoom=max_zoom,
+                scratch_dir=scratch_dir,
+                overwrite=overwrite,
+                hillshade=hillshade,
+            )
         console.print(
             "[green]OK[/green] Terrain PMTiles created: "
             f"{summary.pmtiles_path} (maximum native zoom {summary.max_zoom})"
@@ -718,29 +739,36 @@ def maplibre_stored_map_command(
         help="Large local scratch directory for colorization and raster tiling",
     ),
     overwrite: bool = typer.Option(False, "--overwrite", help="Replace the layer and display derivative"),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Publish a queryable RASMapper Stored Map under its source plan."""
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.maplibre import package_maplibre_stored_map
 
     try:
-        summary = package_maplibre_stored_map(
-            cog_path,
-            viewer_dir,
-            plan=plan,
-            map_type=map_type,
-            name=name,
-            profile=profile,
-            geometry=geometry,
-            layer_id=layer_id,
-            source_cog=source_cog,
-            units=units,
-            visible=visible,
-            domain_policy=domain_policy,
-            max_zoom=max_zoom,
-            scratch_dir=scratch_dir,
-            overwrite=overwrite,
-        )
+        with accelerator_options(accelerator):
+            summary = package_maplibre_stored_map(
+                cog_path,
+                viewer_dir,
+                plan=plan,
+                map_type=map_type,
+                name=name,
+                profile=profile,
+                geometry=geometry,
+                layer_id=layer_id,
+                source_cog=source_cog,
+                units=units,
+                visible=visible,
+                domain_policy=domain_policy,
+                max_zoom=max_zoom,
+                scratch_dir=scratch_dir,
+                overwrite=overwrite,
+            )
         console.print(
             "[green]OK[/green] Stored Map PMTiles created: "
             f"{summary.pmtiles_path} ({summary.layer_id})"
@@ -864,22 +892,29 @@ def maplibre_import_stored_maps_command(
         help="Require all supported raster families and Inundation Boundary for every completed plan",
     ),
     overwrite: bool = typer.Option(False, "--overwrite", help="Replace imported artifacts and viewer layers"),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Import and publish a complete distributed RasProcess Stored Map tranche."""
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.stored_maps import import_rasprocess_stored_maps
 
     try:
-        summary = import_rasprocess_stored_maps(
-            maps_dir,
-            archive_dir,
-            viewer_dir,
-            scratch_dir=scratch_dir,
-            domain_policy=domain_policy,
-            max_zoom=max_zoom,
-            require_all=require_all,
-            overwrite=overwrite,
-        )
+        with accelerator_options(accelerator):
+            summary = import_rasprocess_stored_maps(
+                maps_dir,
+                archive_dir,
+                viewer_dir,
+                scratch_dir=scratch_dir,
+                domain_policy=domain_policy,
+                max_zoom=max_zoom,
+                require_all=require_all,
+                overwrite=overwrite,
+            )
         console.print(
             "[green]OK[/green] Imported Stored Maps: "
             f"{summary.plan_count} plan(s), {summary.raster_count} raster(s), "
@@ -967,30 +1002,37 @@ def maplibre_calculated_map_command(
     max_zoom: Optional[int] = typer.Option(None, "--max-zoom", help="Maximum display zoom"),
     scratch_dir: Optional[Path] = typer.Option(None, "--scratch-dir", help="Local raster scratch directory"),
     overwrite: bool = typer.Option(False, "--overwrite", help="Replace the layer and display derivative"),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Publish a controlled calculated raster under its source plan."""
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.maplibre import package_maplibre_calculated_map
 
     try:
-        summary = package_maplibre_calculated_map(
-            cog_path,
-            viewer_dir,
-            plan=plan,
-            recipe_id=recipe,
-            name=name,
-            profile=profile,
-            geometry=geometry,
-            layer_id=layer_id,
-            source_cog=source_cog,
-            units=units,
-            provenance_path=provenance,
-            visible=visible,
-            domain_policy=domain_policy,
-            max_zoom=max_zoom,
-            scratch_dir=scratch_dir,
-            overwrite=overwrite,
-        )
+        with accelerator_options(accelerator):
+            summary = package_maplibre_calculated_map(
+                cog_path,
+                viewer_dir,
+                plan=plan,
+                recipe_id=recipe,
+                name=name,
+                profile=profile,
+                geometry=geometry,
+                layer_id=layer_id,
+                source_cog=source_cog,
+                units=units,
+                provenance_path=provenance,
+                visible=visible,
+                domain_policy=domain_policy,
+                max_zoom=max_zoom,
+                scratch_dir=scratch_dir,
+                overwrite=overwrite,
+            )
         console.print(
             "[green]OK[/green] Calculated Map PMTiles created: "
             f"{summary.pmtiles_path} ({summary.layer_id})"
@@ -1268,6 +1310,11 @@ def terrain_command(
     no_register: bool = typer.Option(
         False, "--no-register", help="Don't register new terrain in rasmap"
     ),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Consolidate project terrains into a single merged TIFF and HEC-RAS terrain HDF.
 
@@ -1276,23 +1323,25 @@ def terrain_command(
     terrain HDF via RasProcess.exe.
     """
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.terrain import consolidate_terrain
 
     terrain_list = [t.strip() for t in terrains.split(",")] if terrains else None
 
     try:
-        result = consolidate_terrain(
-            project,
-            output,
-            terrain_name=name,
-            downsample_factor=downsample,
-            target_resolution=resolution,
-            terrain_names=terrain_list,
-            units=units,
-            ras_version=ras_version,
-            create_hdf=not tiff_only,
-            register_rasmap=not no_register,
-        )
+        with accelerator_options(accelerator):
+            result = consolidate_terrain(
+                project,
+                output,
+                terrain_name=name,
+                downsample_factor=downsample,
+                target_resolution=resolution,
+                terrain_names=terrain_list,
+                units=units,
+                ras_version=ras_version,
+                create_hdf=not tiff_only,
+                register_rasmap=not no_register,
+            )
         console.print(f"[green]OK[/green] Terrain output: {result}")
     except Exception as e:
         Console().print(f"[red]ERROR:[/red] {e}")
@@ -1534,6 +1583,11 @@ def map_command(
         True, "--fast-map-fallback/--fast-map-strict",
         help="Fall back to RAS Mapper when fast-map cannot map a plan, or fail",
     ),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Generate result rasters (WSE, Depth, Velocity, etc.) via RasStoreMapHelper.
 
@@ -1557,6 +1611,7 @@ def map_command(
     one is contoured on its stored-map effective terrain.
     """
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.mapping import generate_result_maps
 
     plans_list = [p.strip() for p in plans.split(",")] if plans else None
@@ -1567,54 +1622,55 @@ def map_command(
             map_reserve_memory_mb,
             map_gdal_cache_mb,
         )
-        generate_result_maps(
-            project,
-            output,
-            plans=plans_list,
-            profile=profile,
-            wse=wse,
-            depth=depth,
-            velocity=velocity,
-            froude=froude,
-            shear_stress=shear_stress,
-            depth_x_velocity=dv,
-            depth_x_velocity_sq=dv_sq,
-            inundation_boundary=inundation_boundary,
-            arrival_time=arrival_time,
-            duration=duration,
-            recession=recession,
-            percent_inundated=percent_inundated,
-            arrival_depth=arrival_depth,
-            terrain_name=terrain_name,
-            ras_version=ras_version,
-            rasprocess_path=rasprocess,
-            render_mode=render_mode,
-            min_depth=min_depth,
-            reproject_wgs84=wgs84,
-            convert_cog=cog,
-            timeout=timeout,
-            skip_errors=skip_errors,
-            keep_postprocessing=keep_postprocessing,
-            performance=performance,
-            map_engine=map_engine,
-            fast_map_terrain=fast_map_terrain,
-            fast_map_threads=fast_map_threads,
-            fast_map_memory_mib=fast_map_memory_mib,
-            fast_map_boundary=fast_map_boundary,
-            fast_map_terrain_hdf=fast_map_terrain_hdf,
-            fast_map_source_terrain=fast_map_source_terrain,
-            fast_map_whole_simulation=fast_map_whole_simulation,
-            fast_map_velocity=fast_map_velocity,
-            fast_map_derived=fast_map_derived,
-            fast_map_shear=fast_map_shear,
-            fast_map_boundary_method=fast_map_boundary_method,
-            fast_map_effective_terrain=fast_map_effective_terrain,
-            fast_map_storage_areas=fast_map_storage_areas,
-            fast_map_terrain_crs_fnv1a64=fast_map_terrain_crs_hash,
-            fast_map_invalid_cells=fast_map_invalid_cells,
-            fast_map_writer=fast_map_writer,
-            fast_map_fallback=fast_map_fallback,
-        )
+        with accelerator_options(accelerator):
+            generate_result_maps(
+                project,
+                output,
+                plans=plans_list,
+                profile=profile,
+                wse=wse,
+                depth=depth,
+                velocity=velocity,
+                froude=froude,
+                shear_stress=shear_stress,
+                depth_x_velocity=dv,
+                depth_x_velocity_sq=dv_sq,
+                inundation_boundary=inundation_boundary,
+                arrival_time=arrival_time,
+                duration=duration,
+                recession=recession,
+                percent_inundated=percent_inundated,
+                arrival_depth=arrival_depth,
+                terrain_name=terrain_name,
+                ras_version=ras_version,
+                rasprocess_path=rasprocess,
+                render_mode=render_mode,
+                min_depth=min_depth,
+                reproject_wgs84=wgs84,
+                convert_cog=cog,
+                timeout=timeout,
+                skip_errors=skip_errors,
+                keep_postprocessing=keep_postprocessing,
+                performance=performance,
+                map_engine=map_engine,
+                fast_map_terrain=fast_map_terrain,
+                fast_map_threads=fast_map_threads,
+                fast_map_memory_mib=fast_map_memory_mib,
+                fast_map_boundary=fast_map_boundary,
+                fast_map_terrain_hdf=fast_map_terrain_hdf,
+                fast_map_source_terrain=fast_map_source_terrain,
+                fast_map_whole_simulation=fast_map_whole_simulation,
+                fast_map_velocity=fast_map_velocity,
+                fast_map_derived=fast_map_derived,
+                fast_map_shear=fast_map_shear,
+                fast_map_boundary_method=fast_map_boundary_method,
+                fast_map_effective_terrain=fast_map_effective_terrain,
+                fast_map_storage_areas=fast_map_storage_areas,
+                fast_map_terrain_crs_fnv1a64=fast_map_terrain_crs_hash,
+                fast_map_invalid_cells=fast_map_invalid_cells,
+                fast_map_writer=fast_map_writer,
+                fast_map_fallback=fast_map_fallback,
+            )
     except Exception as e:
         Console().print(f"[red]ERROR:[/red] {e}")
         raise typer.Exit(1)
@@ -1840,6 +1896,11 @@ def map_hdf_command(
         True, "--fast-map-fallback/--fast-map-strict",
         help="Fall back to RAS Mapper when fast-map cannot map the plan, or fail",
     ),
+    accelerator: Optional[str] = typer.Option(
+        None,
+        "--accelerator",
+        help="Execution backend: cpu (default), auto, gpu, or gpu_strict (env: RAS2CNG_ACCELERATOR)",
+    ),
 ):
     """Generate result rasters from just a plan HDF + terrain (no project needed).
 
@@ -1863,6 +1924,7 @@ def map_hdf_command(
     """
     import shutil
 
+    from ras2cng.accelerator import accelerator_options
     from ras2cng.mapping import generate_result_maps
     from ras2cng.scaffold import SCAFFOLD_MARKER, build_scaffold
 
@@ -1930,57 +1992,58 @@ def map_hdf_command(
             f"({info.meta.project_name} p{info.meta.plan_number})"
         )
 
-        generate_result_maps(
-            info.prj_file,
-            output,
-            plans=[f"p{info.meta.plan_number}"],
-            profile=profile,
-            wse=wse,
-            depth=depth,
-            velocity=velocity,
-            froude=froude,
-            shear_stress=shear_stress,
-            depth_x_velocity=dv,
-            depth_x_velocity_sq=dv_sq,
-            inundation_boundary=inundation_boundary,
-            arrival_time=arrival_time,
-            duration=duration,
-            recession=recession,
-            percent_inundated=percent_inundated,
-            arrival_depth=arrival_depth,
-            ras_version=ras_version,
-            rasprocess_path=rasprocess,
-            render_mode=render_mode,
-            min_depth=min_depth,
-            reproject_wgs84=wgs84,
-            convert_cog=cog,
-            timeout=timeout,
-            skip_errors=False,
-            keep_postprocessing=keep_postprocessing,
-            performance=performance,
-            map_engine=map_engine,
-            # One raw TIFF with no modifications is the registered terrain.
-            fast_map_terrain=fast_map_terrain or (
-                terrain[0] if terrain and len(terrain) == 1 else None
-            ),
-            fast_map_threads=fast_map_threads,
-            fast_map_memory_mib=fast_map_memory_mib,
-            fast_map_boundary=fast_map_boundary,
-            fast_map_terrain_hdf=fast_map_terrain_hdf or terrain_hdf,
-            fast_map_source_terrain=fast_map_source_terrain,
-            fast_map_whole_simulation=fast_map_whole_simulation,
-            fast_map_velocity=fast_map_velocity,
-            fast_map_derived=fast_map_derived,
-            fast_map_shear=fast_map_shear,
-            fast_map_boundary_method=fast_map_boundary_method,
-            fast_map_effective_terrain=fast_map_effective_terrain,
-            fast_map_storage_areas=fast_map_storage_areas,
-            fast_map_terrain_crs_fnv1a64=fast_map_terrain_crs_hash,
-            fast_map_invalid_cells=fast_map_invalid_cells,
-            fast_map_writer=fast_map_writer,
-            fast_map_fallback=fast_map_fallback and not native_only,
-            native_only=native_only,
-        )
+        with accelerator_options(accelerator):
+            generate_result_maps(
+                info.prj_file,
+                output,
+                plans=[f"p{info.meta.plan_number}"],
+                profile=profile,
+                wse=wse,
+                depth=depth,
+                velocity=velocity,
+                froude=froude,
+                shear_stress=shear_stress,
+                depth_x_velocity=dv,
+                depth_x_velocity_sq=dv_sq,
+                inundation_boundary=inundation_boundary,
+                arrival_time=arrival_time,
+                duration=duration,
+                recession=recession,
+                percent_inundated=percent_inundated,
+                arrival_depth=arrival_depth,
+                ras_version=ras_version,
+                rasprocess_path=rasprocess,
+                render_mode=render_mode,
+                min_depth=min_depth,
+                reproject_wgs84=wgs84,
+                convert_cog=cog,
+                timeout=timeout,
+                skip_errors=False,
+                keep_postprocessing=keep_postprocessing,
+                performance=performance,
+                map_engine=map_engine,
+                # One raw TIFF with no modifications is the registered terrain.
+                fast_map_terrain=fast_map_terrain or (
+                    terrain[0] if terrain and len(terrain) == 1 else None
+                ),
+                fast_map_threads=fast_map_threads,
+                fast_map_memory_mib=fast_map_memory_mib,
+                fast_map_boundary=fast_map_boundary,
+                fast_map_terrain_hdf=fast_map_terrain_hdf or terrain_hdf,
+                fast_map_source_terrain=fast_map_source_terrain,
+                fast_map_whole_simulation=fast_map_whole_simulation,
+                fast_map_velocity=fast_map_velocity,
+                fast_map_derived=fast_map_derived,
+                fast_map_shear=fast_map_shear,
+                fast_map_boundary_method=fast_map_boundary_method,
+                fast_map_effective_terrain=fast_map_effective_terrain,
+                fast_map_storage_areas=fast_map_storage_areas,
+                fast_map_terrain_crs_fnv1a64=fast_map_terrain_crs_hash,
+                fast_map_invalid_cells=fast_map_invalid_cells,
+                fast_map_writer=fast_map_writer,
+                fast_map_fallback=fast_map_fallback and not native_only,
+                native_only=native_only,
+            )
     except Exception as e:
         Console().print(f"[red]ERROR:[/red] {e}")
         raise typer.Exit(1)

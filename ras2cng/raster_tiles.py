@@ -176,6 +176,52 @@ def streaming_warp_supported() -> bool:
     return _signature_has(getattr(terrio, "warp", None), "max_memory_mib")
 
 
+def _fused_pmtiles_callable() -> Any:
+    """Return terrio's fused zero-temp-file shaded-relief+warp->PMTiles callable, or None.
+
+    Capability-detected on ``terrio-clb`` builds that fuse ``dem`` + ``warp`` +
+    ``PMTiles`` pyramid in one streaming pass (no intermediate GeoTIFFs on disk).
+    Checks ``terrio.raster_tiles_from_source`` first, then a fused
+    ``terrio.raster_tiles`` accepting ``color_file`` and ``t_srs``.
+    """
+    try:
+        import terrio
+    except ImportError:
+        return None
+    fn = getattr(terrio, "raster_tiles_from_source", None)
+    if callable(fn):
+        return fn
+    rt = getattr(terrio, "raster_tiles", None)
+    if callable(rt) and _signature_has(rt, "color_file", "t_srs"):
+        return rt
+    return None
+
+
+def fused_pmtiles_supported() -> bool:
+    """True when the installed ``terrio`` fuses relief + EPSG:3857 warp + PMTiles."""
+    return _fused_pmtiles_callable() is not None
+
+
+def gpu_dem_supported() -> bool:
+    """True when ``terrio.dem`` accepts a GPU selector (``gpu=`` or ``accelerator=``)."""
+    try:
+        import terrio
+    except ImportError:
+        return False
+    fn = getattr(terrio, "dem", None)
+    return _signature_has(fn, "gpu") or _signature_has(fn, "accelerator")
+
+
+def gpu_warp_supported() -> bool:
+    """True when ``terrio.warp`` accepts a GPU selector (``gpu=`` or ``accelerator=``)."""
+    try:
+        import terrio
+    except ImportError:
+        return False
+    fn = getattr(terrio, "warp", None)
+    return _signature_has(fn, "gpu") or _signature_has(fn, "accelerator")
+
+
 def max_memory_mib() -> Optional[float]:
     value = os.environ.get(MAX_MEMORY_ENV, "").strip()
     if not value:
@@ -189,10 +235,11 @@ def max_memory_mib() -> Optional[float]:
 def check_fits(path: Path) -> None:
     """Raise :class:`TerrioTooLarge` when the raster exceeds the budget.
 
-    The budget applies only to the in-memory path: a terrio that streams the
-    relief, warp and pyramid holds no raster whole, so any size fits.
+    The budget applies only to the in-memory path: a terrio that fuses or
+    streams the relief, warp and pyramid holds no raster whole, so any size
+    fits.
     """
-    if streaming_dem_supported() and streaming_warp_supported():
+    if fused_pmtiles_supported() or (streaming_dem_supported() and streaming_warp_supported()):
         return
     import terrio
 
@@ -251,6 +298,8 @@ def render_pmtiles(
     hillshade: bool = False,
     name: Optional[str] = None,
     scratch_dir: Optional[Path] = None,
+    accelerator: Optional[str] = None,
+    provenance: Optional[dict[str, Any]] = None,
 ) -> None:
     """Colour-relieve, optionally hillshade, warp and tile a raster with terrio.
 
@@ -258,19 +307,110 @@ def render_pmtiles(
     resolution of ``max_zoom`` with target-aligned pixels, PNG tiles, and a
     pyramid down to the zoom whose single tile covers the raster.
 
-    Streams when the installed terrio can (see :func:`streaming_dem_supported`);
-    the tiles are the in-memory path's (pinned by tests). ``scratch_dir`` holds
-    the streaming intermediates; the system temporary directory by default.
+    When a ``terrio-clb`` build exposes the fused zero-temp-file pipeline
+    (:func:`fused_pmtiles_supported`), runs ``shaded-relief + EPSG:3857 warp +
+    PMTiles`` in one pass without intermediate GeoTIFFs.  Otherwise streams
+    when the installed terrio can (:func:`streaming_dem_supported`), or falls
+    back to the in-memory path on stock PyPI ``terrio``.
+
+    ``accelerator`` (``cpu | auto | gpu | gpu_strict``; ``None`` reads
+    ``RAS2CNG_ACCELERATOR`` / active CLI context, defaulting to ``cpu``)
+    controls optional ``wgpu`` offload while honoring
+    ``RAS2CNG_TERRIO_MAX_MEMORY_MIB`` for UMA memory budgets.  When
+    ``provenance`` is passed as a dict, it is populated with the execution path
+    and accelerator metadata.
     """
-    if streaming_dem_supported():
+    from ras2cng.accelerator import select_accelerator
+
+    selection = select_accelerator(
+        accelerator, target="terrio", max_memory_mib=max_memory_mib()
+    )
+    if fused_pmtiles_supported():
+        _render_fused(
+            Path(cog_path), Path(output), ramp_path=Path(ramp_path), max_zoom=max_zoom,
+            kind=kind, hillshade=hillshade, name=name, selection=selection,
+            provenance=provenance,
+        )
+    elif streaming_dem_supported():
         _render_streaming(
             Path(cog_path), Path(output), ramp_path=Path(ramp_path), max_zoom=max_zoom,
             kind=kind, hillshade=hillshade, name=name, scratch_dir=scratch_dir,
+            selection=selection, provenance=provenance,
         )
     else:
         _render_in_memory(
             Path(cog_path), Path(output), ramp_path=Path(ramp_path), max_zoom=max_zoom,
-            kind=kind, hillshade=hillshade, name=name,
+            kind=kind, hillshade=hillshade, name=name, selection=selection,
+            provenance=provenance,
+        )
+
+
+def _render_fused(
+    cog_path: Path,
+    output: Path,
+    *,
+    ramp_path: Path,
+    max_zoom: int,
+    kind: str,
+    hillshade: bool,
+    name: Optional[str],
+    selection: Any,
+    provenance: Optional[dict[str, Any]] = None,
+) -> None:
+    """Zero-temp-file fused shaded-relief + EPSG:3857 warp -> PMTiles pass."""
+    import terrio
+
+    from ras2cng.accelerator import terrio_gpu_kwargs
+    from ras2cng.cog import atomic_output
+
+    fused_fn = _fused_pmtiles_callable()
+    assert fused_fn is not None
+    resolution = _WEB_MERCATOR_INITIAL_RESOLUTION / (2 ** int(max_zoom))
+    gpu_kw = terrio_gpu_kwargs(selection, fused_fn, op_name="terrio.raster_tiles_from_source")
+    memory = max_memory_mib()
+    memory_kw = (
+        {"max_memory_mib": memory}
+        if memory and "max_memory_mib" not in gpu_kw and _signature_has(fused_fn, "max_memory_mib")
+        else {}
+    )
+    hillshade_kw: dict[str, Any] = {}
+    if hillshade:
+        hillshade_kw = {
+            "hillshade": True,
+            "multidirectional": True,
+            "compute_edges": True,
+            "scale": _hillshade_scale(terrio.open(str(cog_path))),
+            "hillshade_strength": HILLSHADE_STRENGTH,
+        }
+    else:
+        hillshade_kw = {"hillshade": False}
+
+    with atomic_output(output, suffix=".pmtiles") as staged:
+        fused_fn(
+            str(cog_path),
+            str(staged),
+            color_file=str(ramp_path),
+            alpha=True,
+            t_srs="EPSG:3857",
+            tr=(resolution, resolution),
+            tap=True,
+            resampling="bilinear",
+            max_zoom=int(max_zoom),
+            overview_resampling=overview_resampling(kind),
+            tile_format="PNG",
+            name=name or "display",
+            description=name or "display",
+            **hillshade_kw,
+            **memory_kw,
+            **gpu_kw,
+        )
+    if provenance is not None:
+        used_gpu = bool(gpu_kw)
+        provenance.update(
+            path="fused-gpu" if used_gpu else "fused-cpu",
+            intermediate_tifs=0,
+            overview_resampling=overview_resampling(kind),
+            accelerator=selection.to_viewer_dict(),
         )
 
 
@@ -284,16 +424,25 @@ def _render_streaming(
     hillshade: bool,
     name: Optional[str],
     scratch_dir: Optional[Path],
+    selection: Any = None,
+    provenance: Optional[dict[str, Any]] = None,
 ) -> None:
     """Relief (and hillshade) path to path, chunked warp, streamed pyramid."""
     import tempfile
 
     import terrio
 
+    from ras2cng.accelerator import select_accelerator, terrio_gpu_kwargs
     from ras2cng.cog import atomic_output
 
+    if selection is None:
+        selection = select_accelerator(None, target="terrio", max_memory_mib=max_memory_mib())
     memory = max_memory_mib()
     memory_kw = {"max_memory_mib": memory} if memory else {}
+    dem_gpu_kw = terrio_gpu_kwargs(selection, terrio.dem, op_name="terrio.dem")
+    warp_gpu_kw = terrio_gpu_kwargs(selection, terrio.warp, op_name="terrio.warp")
+    dem_mem_kw = {k: v for k, v in memory_kw.items() if k not in dem_gpu_kw}
+    warp_mem_kw = {k: v for k, v in memory_kw.items() if k not in warp_gpu_kw}
     with tempfile.TemporaryDirectory(
         prefix="ras2cng-tiles-", dir=str(scratch_dir) if scratch_dir is not None else None,
     ) as temporary:
@@ -301,7 +450,7 @@ def _render_streaming(
         relief_path = work / "relief.tif"
         common = dict(
             color_file=str(ramp_path), alpha=True, dst=str(relief_path),
-            **_INTERMEDIATE, **memory_kw,
+            **_INTERMEDIATE, **dem_mem_kw, **dem_gpu_kw,
         )
         if hillshade:
             # One pass: colour relief darkened by 1 - s * (1 - shade / 255)
@@ -314,19 +463,29 @@ def _render_streaming(
         else:
             relief = terrio.dem(str(cog_path), "color-relief", **common)
 
+        intermediate_count = 1
         if streaming_warp_supported():
+            intermediate_count = 2
             web = terrio.warp(
                 str(relief_path), dst=str(work / "display-3857.tif"),
-                **_warp_options(max_zoom), **_INTERMEDIATE, **memory_kw,
+                **_warp_options(max_zoom), **_INTERMEDIATE, **warp_mem_kw, **warp_gpu_kw,
             )
         else:
             # Older terrio: the relief is read whole for the warp, but the
             # pyramid below still streams from it.
-            web = terrio.warp(relief, **_warp_options(max_zoom))
+            web = terrio.warp(relief, **_warp_options(max_zoom), **warp_gpu_kw)
         del relief
         with atomic_output(output, suffix=".pmtiles") as staged:
             web.write(str(staged), driver="PMTiles", options=_pmtiles_options(max_zoom, kind, name))
         del web
+    if provenance is not None:
+        used_gpu = bool(dem_gpu_kw or warp_gpu_kw)
+        provenance.update(
+            path="streaming-gpu" if used_gpu else "streaming-cpu",
+            intermediate_tifs=intermediate_count,
+            overview_resampling=overview_resampling(kind),
+            accelerator=selection.to_viewer_dict(),
+        )
 
 
 def _render_in_memory(
@@ -338,20 +497,30 @@ def _render_in_memory(
     kind: str,
     hillshade: bool,
     name: Optional[str],
+    selection: Any = None,
+    provenance: Optional[dict[str, Any]] = None,
 ) -> None:
     """The original path for terrio releases without streaming (stock 0.5.0)."""
     import numpy as np
     import terrio
 
+    from ras2cng.accelerator import select_accelerator, terrio_gpu_kwargs
     from ras2cng.cog import atomic_output
 
+    if selection is None:
+        selection = select_accelerator(None, target="terrio", max_memory_mib=max_memory_mib())
+    dem_gpu_kw = terrio_gpu_kwargs(selection, terrio.dem, op_name="terrio.dem")
+    warp_gpu_kw = terrio_gpu_kwargs(selection, terrio.warp, op_name="terrio.warp")
+
     check_fits(cog_path)
-    relief = terrio.dem(str(cog_path), "color-relief", color_file=str(ramp_path), alpha=True)
+    relief = terrio.dem(
+        str(cog_path), "color-relief", color_file=str(ramp_path), alpha=True, **dem_gpu_kw
+    )
     source = relief
     if hillshade:
         shade = terrio.dem(
             str(cog_path), "hillshade", multidirectional=True, compute_edges=True,
-            scale=_hillshade_scale(relief),
+            scale=_hillshade_scale(relief), **dem_gpu_kw,
         )
         rgba = np.asarray(relief.read()).copy()
         values = np.asarray(shade.read()).astype(np.float32)
@@ -366,6 +535,14 @@ def _render_in_memory(
         source = terrio.Raster.from_array(rgba, relief.transform, crs=relief.crs)
         del rgba, values, shade
 
-    web = terrio.warp(source, **_warp_options(max_zoom))
+    web = terrio.warp(source, **_warp_options(max_zoom), **warp_gpu_kw)
     with atomic_output(Path(output), suffix=".pmtiles") as staged:
         web.write(str(staged), driver="PMTiles", options=_pmtiles_options(max_zoom, kind, name))
+    if provenance is not None:
+        used_gpu = bool(dem_gpu_kw or warp_gpu_kw)
+        provenance.update(
+            path="in-memory-gpu" if used_gpu else "in-memory",
+            intermediate_tifs=0,
+            overview_resampling=overview_resampling(kind),
+            accelerator=selection.to_viewer_dict(),
+        )

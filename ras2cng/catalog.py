@@ -180,6 +180,7 @@ class Manifest:
     terrain_sources: list[dict] = field(default_factory=list)
     maps: list[dict] = field(default_factory=list)
     postprocessing: dict = field(default_factory=dict)
+    accelerator: dict = field(default_factory=dict)
     # Export steps that failed and were skipped (skip_errors): {step, file, error}
     errors: list[dict] = field(default_factory=list)
     schema_version: str = SCHEMA_VERSION
@@ -258,6 +259,8 @@ class Manifest:
             d["maps"] = self.maps
         if self.postprocessing:
             d["postprocessing"] = self.postprocessing
+        if self.accelerator:
+            d["accelerator"] = self.accelerator
         if self.errors:
             d["errors"] = self.errors
         return d
@@ -284,6 +287,7 @@ class Manifest:
             terrain_sources=data.get("terrain_sources", []),
             maps=data.get("maps", []),
             postprocessing=data.get("postprocessing", {}),
+            accelerator=data.get("accelerator", {}),
             errors=data.get("errors", []),
             schema_version=data.get("schema_version", PYTHON_PATH_SCHEMA_VERSION),
         )

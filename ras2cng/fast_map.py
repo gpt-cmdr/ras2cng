@@ -336,6 +336,28 @@ INVALID_CELLS_SCHEMA = "fim-invalid-cells/1"
 PRODUCT_WRITERS = ("auto", "native", "rasterio")
 PRODUCT_WRITER_ENV = "RAS2CNG_FAST_MAP_WRITER"
 
+# Single-pass resident-terrain stored-map plan bundle (Phase 3 hook).
+# Generates all qualified raster stored maps (WSE, Depth, Velocity, D x V,
+# D x V^2, Froude, Shear Stress, Arrival Time, Duration, Percent Inundated)
+# in one terrain-decode / ownership pass instead of 4-6 separate invocations.
+PLAN_BUNDLE_METHOD = "plan-bundle/1"
+PLAN_BUNDLE_ENV = "RAS2CNG_FAST_MAP_PLAN_BUNDLE"
+FAST_MAP_PLAN_BUNDLE_MANIFEST = "fast_map_plan_bundle_manifest.json"
+PLAN_BUNDLE_RASTER_TYPES = (
+    "wse",
+    "depth",
+    "velocity",
+    "depth_x_velocity",
+    "depth_x_velocity_sq",
+    "froude",
+    "shear_stress",
+    "arrival_time",
+    "duration",
+    "percent_inundated",
+)
+# Single-pass area-matched COG delivery through fast-map ``final_format``.
+FINAL_FORMAT_AREA_MATCHED = "area_matched"
+
 
 class FastMapProducts(dict):
     """``{map_type: [paths]}`` plus the engine's ``invalid_cells`` record.
@@ -343,10 +365,15 @@ class FastMapProducts(dict):
     ``invalid_cells`` is the ``fim-invalid-cells/1`` record ras-commander
     attaches to the product manifest (``None`` on ras-commander < 0.110.2).
     ``product_writer`` is the delivery path actually used.
+    ``accelerator`` records the active accelerator/adapter provenance.
+    ``direct_cog_types`` names map types already written as validated single-pass
+    area-matched COGs through ``fast-map`` ``final_format``.
     """
 
     invalid_cells: Optional[dict] = None
     product_writer: Optional[str] = None
+    accelerator: Optional[dict] = None
+    direct_cog_types: tuple[str, ...] = ()
 
 
 class FastMapUnavailable(RuntimeError):
@@ -394,6 +421,210 @@ def default_working_mib() -> int:
     except Exception:
         return 4096
     return int(max(1024, min(total_mib // 4, 16384)))
+
+
+def _effective_working_mib(
+    max_working_mib: Optional[int], selection: Any = None
+) -> int:
+    """Resolve ``max_working_mib``, accounting for UMA iGPU memory budgets."""
+    budget = default_working_mib() if max_working_mib is None else int(max_working_mib)
+    if selection is not None and getattr(selection, "max_memory_mib", None) is not None:
+        if getattr(selection, "use_gpu", False) and getattr(selection, "is_uma", False):
+            # On UMA iGPUs, GPU buffers allocate out of host DDR4 RAM: cap
+            # engine working admission to stay within the configured UMA limit.
+            budget = min(budget, max(64, int(selection.max_memory_mib)))
+    return budget
+
+
+def gpu_acceleration_info() -> dict[str, Any]:
+    """Capability-detected GPU info from ``RasFim.get_engine_info()``."""
+    from ras2cng.accelerator import fast_map_gpu_info
+
+    return fast_map_gpu_info()
+
+
+def _final_format_capability() -> dict[str, Any]:
+    """Return the engine's ``native_final_format`` / ``final_format`` capability dict, if any."""
+    for kind in ("plan_bundle", "sloping"):
+        record = engine_method(kind)
+        if not isinstance(record, dict):
+            continue
+        fmt = record.get("native_final_format") or record.get("final_format")
+        if isinstance(fmt, dict):
+            return fmt
+        if record.get("final_format_area_matched") is True:
+            return {"overview_resampling": [FINAL_FORMAT_AREA_MATCHED]}
+    return {}
+
+
+def final_format_area_matched_supported() -> bool:
+    """True when ``fast-map`` supports single-pass ``final_format`` area-matched COGs.
+
+    Capability-detected on ``RasFim`` + ``ras2fim-batch method``: requires
+    ``final_format`` on ``RasFim.map_sloping_profiles`` (or ``map_plan_bundle``)
+    and an engine method record advertising ``area_matched`` overview resampling
+    inside ``native_final_format`` / ``final_format``.  Returns ``False`` on
+    stock releases.
+    """
+    try:
+        from ras_commander import RasFim
+    except ImportError:
+        return False
+    has_kw = _has_kwargs(getattr(RasFim, "map_sloping_profiles", None), "final_format") or _has_kwargs(
+        getattr(RasFim, "map_plan_bundle", None), "final_format"
+    )
+    if not has_kw:
+        return False
+    fmt = _final_format_capability()
+    if not fmt:
+        return False
+    resamplings = fmt.get("overview_resampling") or fmt.get("overview_resamplings") or ()
+    return FINAL_FORMAT_AREA_MATCHED in resamplings or fmt.get("area_matched") is True
+
+
+def build_final_format_spec(
+    *,
+    nodata: float = -9999.0,
+    blocksize: Optional[int] = None,
+    zlevel: int = 6,
+    overview_factors: Optional[list[int]] = None,
+    compress: Optional[str] = None,
+    lerc_max_z_error: Any = None,
+    categorical: bool = False,
+) -> dict[str, Any]:
+    """Build a ``fast-map`` ``final_format`` wire spec matching ``FinalFormat``.
+
+    Matches ``ras-commander-fast-map``'s ``#[serde(deny_unknown_fields)]``
+    ``FinalFormat`` struct (``nodata``, ``block_size``, ``zlevel``,
+    ``overview_resampling``, optional ``overview_factors``) and only includes
+    extended COG/LERC keys when the engine's ``native_final_format`` capability
+    record explicitly advertises them.
+    """
+    from ras2cng import cog
+
+    resolved_block = cog.DEFAULT_BLOCKSIZE if blocksize is None else int(blocksize)
+    spec: dict[str, Any] = {
+        "nodata": float(nodata),
+        "block_size": resolved_block,
+        "zlevel": int(zlevel),
+        "overview_resampling": "area_matched_mode" if categorical else FINAL_FORMAT_AREA_MATCHED,
+    }
+    if overview_factors is not None:
+        spec["overview_factors"] = [int(f) for f in overview_factors]
+
+    fmt = _final_format_capability()
+    if fmt.get("cog") is True:
+        spec["cog"] = True
+    if fmt.get("write_overview_tags") is True:
+        spec["write_overview_tags"] = True
+    if fmt.get("max_z_error") is True or "LERC_DEFLATE" in (fmt.get("compressions") or ()):
+        resolved_compress = cog.DEFAULT_COMPRESS if compress is None else str(compress).upper()
+        tol = cog.DEFAULT_LERC_MAX_Z_ERROR if lerc_max_z_error is None else lerc_max_z_error
+        final_compress, final_tol = cog.resolve_compression(
+            resolved_compress,
+            lerc_max_z_error=tol,
+            categorical=categorical,
+            floating_point=True,
+            explicit=False,
+        )
+        spec["compression"] = final_compress
+        if final_tol is not None:
+            spec["max_z_error"] = final_tol
+        elif fmt.get("predictor") is True:
+            spec["predictor"] = 2 if categorical else 3
+    return spec
+
+
+def resolve_plan_bundle(value: Optional[bool] = None) -> bool:
+    """Whether to use ``fast-map`` single-pass plan-bundle when available."""
+    if value is not None:
+        return bool(value)
+    raw = os.environ.get(PLAN_BUNDLE_ENV)
+    if raw is None or not raw.strip():
+        return True
+    text = raw.strip().lower()
+    if text in ("1", "true", "yes", "on", "auto"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"{PLAN_BUNDLE_ENV} must be 1/true/yes/on/auto or 0/false/no/off; got {raw!r}"
+    )
+
+
+def plan_bundle_supported() -> bool:
+    """True when ``RasFim.map_plan_bundle`` and the engine support single-pass plan bundles."""
+    try:
+        from ras_commander import RasFim
+    except ImportError:
+        return False
+    if not callable(getattr(RasFim, "map_plan_bundle", None)):
+        return False
+    bundle = engine_method("plan_bundle")
+    if isinstance(bundle, dict) and bundle:
+        ids = {bundle.get("method_id"), *(bundle.get("compatible_method_ids") or ())}
+        if PLAN_BUNDLE_METHOD in ids or bundle.get("supported") is True:
+            return True
+    sloping = engine_method("sloping")
+    return bool(sloping.get("plan_bundle") == PLAN_BUNDLE_METHOD or sloping.get("plan_bundle") is True)
+
+
+def plan_bundle_plan(
+    map_types: list[str],
+    render: dict[str, Any],
+    *,
+    enabled: Optional[bool] = None,
+    fast_map_velocity: Optional[bool] = None,
+    fast_map_derived: bool = True,
+    fast_map_shear: bool = True,
+    fast_map_whole_simulation: bool = True,
+    profile: str = "Max",
+) -> tuple[list[str], Optional[str]]:
+    """Decide which raster stored maps can run in one resident-terrain plan-bundle call.
+
+    Enforces every existing per-product qualification rule (:func:`velocity_plan`,
+    :func:`derived_plan`, :func:`shear_plan`, :func:`whole_simulation_types`) so
+    the bundle never weakens qualification.  Returns ``(qualified_types, None)``
+    when the engine supports ``plan-bundle/1`` and at least two distinct raster
+    groups qualify; otherwise ``([], reason)`` so the caller runs the existing
+    per-group calls.
+    """
+    if not resolve_plan_bundle(enabled):
+        return [], "plan-bundle disabled"
+    if not plan_bundle_supported():
+        return [], f"installed fast-map does not advertise {PLAN_BUNDLE_METHOD}"
+    if profile != "Max":
+        return [], f"plan-bundle supports the Max profile only (got {profile!r})"
+
+    groups = 0
+    selected: list[str] = []
+    base_types = [t for t in FAST_MAP_RASTER_TYPES if t in map_types]
+    if base_types:
+        selected.extend(base_types)
+        groups += 1
+    if FAST_MAP_VELOCITY in map_types:
+        _, reason = velocity_plan(render, fast_map_velocity)
+        if reason is None:
+            selected.append(FAST_MAP_VELOCITY)
+            groups += 1
+    derived_types = [t for t in FAST_MAP_DERIVED_TYPES if t in map_types]
+    if derived_types and derived_plan(render, fast_map_derived) is None:
+        selected.extend(derived_types)
+        groups += 1
+    if FAST_MAP_SHEAR in map_types:
+        _, reason = shear_plan(render, fast_map_shear)
+        if reason is None:
+            selected.append(FAST_MAP_SHEAR)
+            groups += 1
+    if fast_map_whole_simulation:
+        whole_types, _ = whole_simulation_types(map_types, render)
+        if whole_types and whole_simulation_supported():
+            selected.extend(whole_types)
+            groups += 1
+
+    if groups < 2:
+        return [], "fewer than two raster product groups qualify for plan-bundle"
+    return selected, None
 
 
 def fast_map_status() -> dict[str, Any]:
@@ -1509,6 +1740,7 @@ class TerrainResolver:
         threads: Optional[int] = None,
         max_working_mib: Optional[int] = None,
         stored_map_basis: bool = True,
+        accelerator: Optional[str] = None,
     ) -> None:
         self.prj_file = Path(prj_file)
         #: Try the native effective terrain before the RAS Mapper export.
@@ -1519,6 +1751,7 @@ class TerrainResolver:
         self.stored_map_basis = bool(stored_map_basis)
         self.threads = threads
         self.max_working_mib = max_working_mib
+        self.accelerator = accelerator
         self.ras_version = ras_version
         self.terrain_hdf = Path(terrain_hdf) if terrain_hdf is not None else None
         self.work_dir = Path(work_dir)
@@ -2076,15 +2309,17 @@ class TerrainResolver:
                 version = modification_hecras_version(self.hecras_runtime().release)
                 if version is not None:
                     kwargs["hecras_version"] = version
+            from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+            accel_sel = select_accelerator(self.accelerator, target="fast-map")
+            accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.build_effective_terrain)
             basis, why = self._effective_basis(plan_hdf, hdf, rasmap)
             build = dict(
                 rasmap_path=rasmap if rasmap.is_file() else None,
                 threads=default_threads() if self.threads is None else int(self.threads),
-                max_working_mib=(
-                    default_working_mib() if self.max_working_mib is None
-                    else int(self.max_working_mib)
-                ),
+                max_working_mib=_effective_working_mib(self.max_working_mib, accel_sel),
                 **kwargs,
+                **accel_kw,
             )
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -2443,6 +2678,8 @@ def map_plan(
     terrain_kind: Optional[str] = None,
     invalid_cells: Optional[str] = None,
     product_writer: Optional[str] = None,
+    accelerator: Optional[str] = None,
+    direct_cog: bool = False,
 ) -> FastMapProducts:
     """Map one plan's Max WSE/Depth with the Rust engine into ``output_dir``.
 
@@ -2459,6 +2696,9 @@ def map_plan(
     ``product_writer`` (``auto``/``native``/``rasterio``; ``None`` reads
     ``RAS2CNG_FAST_MAP_WRITER``) selects sloping GeoTIFF delivery; see
     :data:`PRODUCT_WRITERS`.
+    ``direct_cog`` requests single-pass ``final_format`` area-matched COG
+    delivery when the installed engine advertises it
+    (:func:`final_format_area_matched_supported`).
     """
     requested = [name for name in map_types if name in FAST_MAP_RASTER_TYPES]
     # ``velocity=True`` here renders velocity in the same plain-sloping call
@@ -2482,6 +2722,9 @@ def map_plan(
     except ImportError as exc:
         raise FastMapUnavailable(f"ras-commander has no RasFim: {exc}") from exc
 
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
     plan_hdf = Path(plan_hdf)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2495,11 +2738,10 @@ def map_plan(
             return FastMapProducts()
 
     work = Path(tempfile.mkdtemp(prefix=".fast-map-", dir=output_dir))
+    used_direct_cog = False
     try:
         common = dict(
-            max_working_mib=(
-                default_working_mib() if max_working_mib is None else int(max_working_mib)
-            ),
+            max_working_mib=_effective_working_mib(max_working_mib, accel_sel),
             threads=threads,
             writer_threads=writer_threads,
             timeout=timeout,
@@ -2517,14 +2759,21 @@ def map_plan(
                 if storage_areas:
                     # Level pools at the storage areas' Maximum Water Surface.
                     scope["storage_areas"] = {"wsel_max": "Max"}
+                accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_horizontal_profiles)
                 manifest = RasFim.map_horizontal_profiles(
                     cells, terrain_tif, work, profiles=["wsel_max"],
-                    hdf_path=plan_hdf, **scope, **common,
+                    hdf_path=plan_hdf, **scope, **common, **accel_kw,
                     **_invalid_cells_kwargs(RasFim.map_horizontal_profiles, invalid_cells),
                 )
             else:
                 pretty = render["mode"] == "slopingPretty"
                 writer = _select_product_writer(product_writer, velocity=want_velocity)
+                accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_sloping_profiles)
+                final_fmt_kw: dict[str, Any] = {}
+                if direct_cog and not want_velocity and final_format_area_matched_supported():
+                    if _has_kwargs(RasFim.map_sloping_profiles, "final_format"):
+                        final_fmt_kw["final_format"] = build_final_format_spec()
+                        used_direct_cog = True
                 manifest = RasFim.map_sloping_profiles(
                     plan_hdf, terrain_tif, work,
                     profiles={"Max": "Max"},
@@ -2535,6 +2784,8 @@ def map_plan(
                     **({"velocity": True} if want_velocity else {}),
                     **({"storage_areas": True} if storage_areas else {}),
                     **({"product_writer": writer} if writer is not None else {}),
+                    **final_fmt_kw,
+                    **accel_kw,
                     **_invalid_cells_kwargs(RasFim.map_sloping_profiles, invalid_cells),
                     **common,
                 )
@@ -2555,6 +2806,9 @@ def map_plan(
         result = FastMapProducts()
         result.invalid_cells = record
         result.product_writer = writer or (None if render["mode"] == "horizontal" else "rasterio")
+        result.accelerator = accel_sel.to_manifest_dict()
+        if used_direct_cog:
+            result.direct_cog_types = tuple(requested)
         for name in requested:
             source = products.get(name)
             if not source or not Path(source).is_file():
@@ -2582,6 +2836,8 @@ def map_plan(
                 "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
                 "invalid_cells_count": (record or {}).get("count"),
                 "product_writer": result.product_writer,
+                "accelerator": result.accelerator,
+                "direct_cog": used_direct_cog,
                 "products": {k: [str(p) for p in v] for k, v in result.items()},
             }
             (output_dir / FAST_MAP_MANIFEST).write_text(
@@ -2647,6 +2903,7 @@ def map_velocity(
     terrain_hdf: Optional[Path] = None,
     terrain_kind: Optional[str] = None,
     invalid_cells: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> FastMapProducts:
     """Map one plan's Max velocity with the Rust engine (``Velocity (Max).tif``).
 
@@ -2682,6 +2939,10 @@ def map_velocity(
         extra["velocity_depth"] = velocity_depth
     if _product_writer_kwarg():
         extra["product_writer"] = "rasterio"  # native delivery excludes velocity
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
+    accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_sloping_profiles)
     work = Path(tempfile.mkdtemp(prefix=".fast-map-velocity-", dir=output_dir))
     try:
         try:
@@ -2698,10 +2959,9 @@ def map_velocity(
                 velocity=True,
                 **({"terrain_hdf": terrain_hdf} if terrain_hdf is not None else {}),
                 **extra,
+                **accel_kw,
                 **_invalid_cells_kwargs(RasFim.map_sloping_profiles, invalid_cells),
-                max_working_mib=(
-                    default_working_mib() if max_working_mib is None else int(max_working_mib)
-                ),
+                max_working_mib=_effective_working_mib(max_working_mib, accel_sel),
                 threads=default_threads() if threads is None else int(threads),
                 writer_threads=writer_threads,
                 timeout=timeout,
@@ -2721,6 +2981,7 @@ def map_velocity(
         result = FastMapProducts({FAST_MAP_VELOCITY: [target]})
         result.invalid_cells = record
         result.product_writer = "rasterio"
+        result.accelerator = accel_sel.to_manifest_dict()
         engine_manifest = work / "fim_manifest.json"
         details = (
             json.loads(engine_manifest.read_text(encoding="utf-8"))
@@ -2739,6 +3000,7 @@ def map_velocity(
             "sloping_pretty_options": list(_pretty_options(render)) if pretty else None,
             "with_faces_method": WITH_FACES_METHOD if pretty and with_faces_options() is not None else None,
             "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
+            "accelerator": result.accelerator,
             "products": {FAST_MAP_VELOCITY: [str(target)]},
         }
         (output_dir / FAST_MAP_VELOCITY_MANIFEST).write_text(
@@ -2787,6 +3049,7 @@ def map_derived(
     terrain_hdf: Optional[Path] = None,
     terrain_kind: Optional[str] = None,
     invalid_cells: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> FastMapProducts:
     """Map RAS Mapper's Max D x V, D x V^2 and Froude in one Rust time-series pass.
 
@@ -2826,7 +3089,11 @@ def map_derived(
         pretty_kwargs = {
             name: bool(render.get(name)) for name in SLOPING_PRETTY_OPTIONS
         }
-    budget = default_working_mib() if max_working_mib is None else int(max_working_mib)
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
+    accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_derived_max)
+    budget = _effective_working_mib(max_working_mib, accel_sel)
     work = Path(tempfile.mkdtemp(prefix=".fast-map-derived-", dir=output_dir))
     try:
         try:
@@ -2836,6 +3103,7 @@ def map_derived(
                 render_mode="slopingPretty" if pretty else "sloping",
                 velocity_depth=velocity_depth,
                 **pretty_kwargs,
+                **accel_kw,
                 threads=default_threads() if threads is None else int(threads),
                 max_working_mib=budget,
                 timeout=timeout,
@@ -2852,6 +3120,7 @@ def map_derived(
         rows = {str(r["product"]): r for _, r in frame.iterrows()}
         result = FastMapProducts()
         result.invalid_cells = record
+        result.accelerator = accel_sel.to_manifest_dict()
         for name in requested:
             row = rows.get(FAST_MAP_DERIVED_TYPES[name])
             source = None if row is None else row.get("tif")
@@ -2881,6 +3150,7 @@ def map_derived(
             "max_derived": frame.attrs.get("max_derived"),
             "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
             "invalid_cells": record,
+            "accelerator": result.accelerator,
             "products": {
                 name: {
                     "path": str(result[name][0]),
@@ -2941,6 +3211,7 @@ def map_shear(
     terrain_hdf: Optional[Path] = None,
     terrain_kind: Optional[str] = None,
     invalid_cells: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> FastMapProducts:
     """Map one plan's Max shear stress with the Rust engine.
 
@@ -2975,6 +3246,10 @@ def map_shear(
     output_dir.mkdir(parents=True, exist_ok=True)
     if _check_scope(RasFim, plan_hdf, _render_storage_areas(render)):
         raise FastMapUnavailable("shear stress is not qualified with storage-area surfaces")
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
+    accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_sloping_profiles)
     work = Path(tempfile.mkdtemp(prefix=".fast-map-shear-", dir=output_dir))
     try:
         try:
@@ -2989,10 +3264,9 @@ def map_shear(
                 # The engine refuses shear with native GeoTIFF delivery.
                 product_writer="rasterio",
                 **({"terrain_hdf": terrain_hdf} if terrain_hdf is not None else {}),
+                **accel_kw,
                 **_invalid_cells_kwargs(RasFim.map_sloping_profiles, invalid_cells),
-                max_working_mib=(
-                    default_working_mib() if max_working_mib is None else int(max_working_mib)
-                ),
+                max_working_mib=_effective_working_mib(max_working_mib, accel_sel),
                 threads=default_threads() if threads is None else int(threads),
                 writer_threads=writer_threads,
                 timeout=timeout,
@@ -3012,6 +3286,7 @@ def map_shear(
         result = FastMapProducts({FAST_MAP_SHEAR: [target]})
         result.invalid_cells = record
         result.product_writer = "rasterio"
+        result.accelerator = accel_sel.to_manifest_dict()
         engine_manifest = work / "fim_manifest.json"
         details = (
             json.loads(engine_manifest.read_text(encoding="utf-8"))
@@ -3033,6 +3308,7 @@ def map_shear(
             "engine_render_mode": "sloping",
             "shear_stress": getattr(manifest, "attrs", {}).get("shear_stress"),
             "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
+            "accelerator": result.accelerator,
             "products": {FAST_MAP_SHEAR: [str(target)]},
         }
         (output_dir / FAST_MAP_SHEAR_MANIFEST).write_text(
@@ -3090,6 +3366,7 @@ def map_whole_simulation(
     max_working_mib: Optional[int] = None,
     terrain_kind: Optional[str] = None,
     invalid_cells: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> FastMapProducts:
     """Map arrival time and percent time inundated with the Rust engine.
 
@@ -3138,6 +3415,10 @@ def map_whole_simulation(
         requested.remove(FAST_MAP_DURATION)
         if not requested:
             return {}
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
+    accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_whole_simulation)
     work = Path(tempfile.mkdtemp(prefix=".fast-map-adr-", dir=output_dir))
     try:
         try:
@@ -3148,11 +3429,10 @@ def map_whole_simulation(
                 terrain_hdf=terrain_hdf,
                 threads=default_threads() if threads is None else int(threads),
                 writer_threads=writer_threads,
-                max_working_mib=(
-                    default_working_mib() if max_working_mib is None else int(max_working_mib)
-                ),
+                max_working_mib=_effective_working_mib(max_working_mib, accel_sel),
                 timeout=timeout,
                 **({"storage_areas": True} if storage_areas else {}),
+                **accel_kw,
                 **_invalid_cells_kwargs(RasFim.map_whole_simulation, invalid_cells),
             )
         except FimUnsupportedError as exc:
@@ -3169,6 +3449,7 @@ def map_whole_simulation(
         rows = {str(r["product"]): r for _, r in manifest.iterrows()}
         result = FastMapProducts()
         result.invalid_cells = record
+        result.accelerator = accel_sel.to_manifest_dict()
         for name in requested:
             row = rows.get(name)
             if row is None or row["status"] not in _COMPLETE_STATUSES:
@@ -3198,6 +3479,7 @@ def map_whole_simulation(
             "duration_rule": DURATION_RULE if FAST_MAP_DURATION in requested else None,
             "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
             "invalid_cells": record,
+            "accelerator": result.accelerator,
             "products": {
                 name: {
                     "path": str(result[name][0]),
@@ -3231,6 +3513,7 @@ def map_boundary(
     invalid_cells: Optional[str] = None,
     terrain_crs_fnv1a64: Optional[str] = None,
     method: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> FastMapProducts:
     """Map one plan's Max inundation boundary with the Rust engine.
 
@@ -3313,10 +3596,14 @@ def map_boundary(
             "deterministic Rust inundation boundaries do not include storage-area "
             "surfaces (--fast-map-boundary-method native-serial does)"
         )
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
+    accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_inundation_boundaries)
     method_kwargs: dict[str, Any] = (
         {"method": "native_serial", "allow_unqualified": True} if native else {}
     )
-    budget = default_working_mib() if max_working_mib is None else int(max_working_mib)
+    budget = _effective_working_mib(max_working_mib, accel_sel)
     crs_kwargs: dict[str, Any] = {}
     if terrain_crs_fnv1a64 is not None:
         if not _has_kwargs(RasFim.map_inundation_boundaries, "terrain_crs_fnv1a64"):
@@ -3338,6 +3625,7 @@ def map_boundary(
                 max_working_mib=budget,
                 max_prepared_mib=budget,
                 timeout=timeout,
+                **accel_kw,
                 **_invalid_cells_kwargs(RasFim.map_inundation_boundaries, invalid_cells),
                 **crs_kwargs,
                 **method_kwargs,
@@ -3393,6 +3681,7 @@ def map_boundary(
             },
             "products": [str(path) for path in products],
             "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
+            "accelerator": accel_sel.to_manifest_dict(),
             # User-supplied engine WKT hash (None: not supplied).
             "terrain_crs_fnv1a64": terrain_crs_fnv1a64,
         }
@@ -3403,6 +3692,185 @@ def map_boundary(
         )
         result = FastMapProducts({FAST_MAP_BOUNDARY: products})
         result.invalid_cells = record
+        result.accelerator = accel_sel.to_manifest_dict()
+        return result
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def map_plan_bundle(
+    plan_hdf: Path,
+    terrain_tif: Path,
+    output_dir: Path,
+    *,
+    map_types: list[str],
+    render: dict[str, Any],
+    profile: str = "Max",
+    threshold: float = 0.0,
+    threads: Optional[int] = None,
+    writer_threads: int = 2,
+    timeout: Optional[float] = None,
+    max_working_mib: Optional[int] = None,
+    terrain_hdf: Optional[Path] = None,
+    terrain_kind: Optional[str] = None,
+    invalid_cells: Optional[str] = None,
+    accelerator: Optional[str] = None,
+    direct_cog: bool = False,
+) -> FastMapProducts:
+    """Map all qualified raster stored maps for one plan in one resident-terrain session.
+
+    Replaces the 4-6 separate ``fast-map`` invocations (WSE/Depth, Velocity,
+    Derived Max, Shear Stress, Whole-Simulation) with a single call to
+    ``RasFim.map_plan_bundle`` when the installed engine advertises
+    :data:`PLAN_BUNDLE_METHOD`.  Terrain tiles, terrain footprint mask, and
+    cell ownership are decoded/built once per slab and shared across every
+    requested raster product.
+
+    When ``direct_cog=True`` and :func:`final_format_area_matched_supported`
+    is true, requests single-pass ``final_format`` area-matched COGs directly;
+    ``result.direct_cog_types`` records which products were delivered as COGs
+    so :func:`ras2cng.mapping._convert_to_cog` validates them with
+    ``rio_cogeo.cog_validate(...)[0]`` and skips the redundant GDAL rewrite.
+    """
+    requested = [t for t in PLAN_BUNDLE_RASTER_TYPES if t in map_types]
+    if not requested:
+        return FastMapProducts()
+    if profile != "Max":
+        raise FastMapUnavailable(
+            f"fast-map plan-bundle maps the Max profile only (got {profile!r})"
+        )
+    if not plan_bundle_supported():
+        raise FastMapUnavailable(
+            f"the installed fast-map / ras-commander do not support {PLAN_BUNDLE_METHOD}"
+        )
+    try:
+        from ras_commander import RasFim
+        from ras_commander.fim.errors import FimUnsupportedError
+    except ImportError as exc:
+        raise FastMapUnavailable(f"ras-commander has no RasFim: {exc}") from exc
+
+    from ras2cng.accelerator import fast_map_accelerator_kwargs, select_accelerator
+
+    accel_sel = select_accelerator(accelerator, target="fast-map")
+    accel_kw = fast_map_accelerator_kwargs(accel_sel, RasFim.map_plan_bundle)
+
+    plan_hdf = Path(plan_hdf)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    storage_areas = _check_scope(RasFim, plan_hdf, _render_storage_areas(render))
+
+    pretty = render["mode"] == "slopingPretty"
+    final_fmt_kw: dict[str, Any] = {}
+    used_direct_cog = False
+    if direct_cog and final_format_area_matched_supported():
+        if _has_kwargs(RasFim.map_plan_bundle, "final_format"):
+            final_fmt_kw["final_format"] = build_final_format_spec()
+            used_direct_cog = True
+
+    engine_products = [FAST_MAP_DERIVED_TYPES.get(t, t) for t in requested]
+    work = Path(tempfile.mkdtemp(prefix=".fast-map-bundle-", dir=output_dir))
+    try:
+        try:
+            manifest = RasFim.map_plan_bundle(
+                plan_hdf,
+                terrain_tif,
+                work,
+                products=tuple(engine_products),
+                profile=profile,
+                render_mode=render["mode"],
+                reduce_shallow_to_horizontal=bool(
+                    pretty and render.get("reduce_shallow_to_horizontal")
+                ),
+                use_depth_weighted_faces=bool(
+                    pretty and render.get("use_depth_weighted_faces")
+                ),
+                threshold=float(threshold),
+                **({"terrain_hdf": terrain_hdf} if terrain_hdf is not None else {}),
+                **({"storage_areas": True} if storage_areas else {}),
+                **final_fmt_kw,
+                **accel_kw,
+                **_invalid_cells_kwargs(RasFim.map_plan_bundle, invalid_cells),
+                threads=default_threads() if threads is None else int(threads),
+                writer_threads=writer_threads,
+                max_working_mib=_effective_working_mib(max_working_mib, accel_sel),
+                timeout=timeout,
+            )
+        except FimUnsupportedError as exc:
+            raise FastMapUnavailable(str(exc)) from exc
+
+        record = _invalid_cells_record(manifest)
+        unit = plan_units(plan_hdf)
+        label = f"{float(threshold):g}{unit}"
+        target_names = {
+            "wse": f"WSE ({profile}).tif",
+            "depth": f"Depth ({profile}).tif",
+            FAST_MAP_VELOCITY: f"Velocity ({profile}).tif",
+            "depth_x_velocity": f"{FAST_MAP_DERIVED_LABELS['depth_x_velocity']} ({profile}).tif",
+            "depth_x_velocity_sq": f"{FAST_MAP_DERIVED_LABELS['depth_x_velocity_sq']} ({profile}).tif",
+            "froude": f"{FAST_MAP_DERIVED_LABELS['froude']} ({profile}).tif",
+            FAST_MAP_SHEAR: f"Shear Stress ({profile}).tif",
+            "arrival_time": f"Arrival Time ({label} hrs).tif",
+            "percent_inundated": f"Percent Time Inundated ({label}).tif",
+            FAST_MAP_DURATION: f"Duration ({label} hrs).tif",
+        }
+
+        # Support either DataFrame (one row per product) or dict return shapes.
+        rows: dict[str, Any] = {}
+        if isinstance(manifest, dict):
+            rows = {str(k): v for k, v in manifest.items()}
+        elif hasattr(manifest, "iterrows"):
+            rows = {str(r["product"]): r for _, r in manifest.iterrows()}
+
+        result = FastMapProducts()
+        result.invalid_cells = record
+        result.product_writer = "final_format" if used_direct_cog else "native"
+        result.accelerator = accel_sel.to_manifest_dict()
+        direct_cogs: list[str] = []
+
+        for name in requested:
+            engine_key = FAST_MAP_DERIVED_TYPES.get(name, name)
+            entry = rows.get(engine_key) if engine_key in rows else rows.get(name)
+            if isinstance(entry, (str, Path)):
+                source = entry
+                is_cog = used_direct_cog
+            elif entry is not None:
+                status = entry.get("status") if hasattr(entry, "get") else None
+                if status is not None and status not in _COMPLETE_STATUSES:
+                    raise RuntimeError(f"fast-map plan-bundle {name} {status}: {entry.get('error')}")
+                source = entry.get("tif") or entry.get("path") or entry.get(f"{name}_tif")
+                is_cog = bool(entry.get("is_cog", used_direct_cog))
+            else:
+                source = None
+                is_cog = False
+            if not source or not Path(source).is_file():
+                raise RuntimeError(f"fast-map plan-bundle reported no {name} product")
+            target = output_dir / target_names[name]
+            os.replace(source, target)
+            result[name] = [target]
+            if is_cog:
+                direct_cogs.append(name)
+
+        result.direct_cog_types = tuple(direct_cogs)
+        details = {
+            "method": PLAN_BUNDLE_METHOD,
+            "plan_hdf": str(plan_hdf),
+            "terrain": str(terrain_tif),
+            "terrain_hdf": str(terrain_hdf) if terrain_hdf is not None else None,
+            "terrain_kind": terrain_kind,
+            "render": render,
+            "threshold": float(threshold),
+            "threshold_units": unit,
+            "storage_areas": storage_areas,
+            "storage_areas_opt_in": _render_storage_areas(render),
+            "invalid_cells_policy": normalize_invalid_cells(invalid_cells),
+            "invalid_cells": record,
+            "accelerator": result.accelerator,
+            "direct_cog_types": list(result.direct_cog_types),
+            "products": {k: [str(p) for p in v] for k, v in result.items()},
+        }
+        (output_dir / FAST_MAP_PLAN_BUNDLE_MANIFEST).write_text(
+            json.dumps(details, indent=2, default=str), encoding="utf-8"
+        )
         return result
     finally:
         shutil.rmtree(work, ignore_errors=True)

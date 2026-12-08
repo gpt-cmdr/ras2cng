@@ -191,6 +191,7 @@ def consolidate_terrain_files(
     target_resolution: Optional[float] = None,
     horizontal_units: str = "Feet",
     source_paths: Optional[list[str | Path]] = None,
+    accelerator: Optional[str] = None,
 ) -> Path:
     """Consolidate an explicit, priority-ordered terrain TIFF mosaic.
 
@@ -198,6 +199,8 @@ def consolidate_terrain_files(
     on the processing host. The first source wins where valid pixels overlap,
     and the normal no-upsample publication policy is always enforced.
     """
+
+    from ras2cng.accelerator import select_accelerator
 
     sources = [Path(path) for path in tif_files]
     if not sources:
@@ -235,6 +238,7 @@ def consolidate_terrain_files(
     console.print(f"[bold]Terrain consolidation:[/bold] {len(sources)} TIFF(s)")
     merged_tif = output_dir / f"{terrain_name}_merged.tif"
     merge_engine, merge_fallback = select_terrain_merge_engine(sources)
+    accel_selection = select_accelerator(accelerator, target="terrio")
     if merge_fallback:
         console.print(f"  [yellow]Note:[/yellow] terrain merge uses rasterio: {merge_fallback}")
     _merge_tifs(
@@ -242,6 +246,7 @@ def consolidate_terrain_files(
         merged_tif,
         target_resolution=decision.target_resolution,
         engine=merge_engine,
+        accelerator=accelerator,
     )
     console.print(f"  Merged -> {merged_tif.name} ({merge_engine})")
 
@@ -256,6 +261,7 @@ def consolidate_terrain_files(
         # whole-output painter warp; opt-in (RAS2CNG_TERRAIN_MERGE_ENGINE).
         "merge_engine": merge_engine,
         "merge_engine_fallback_reason": merge_fallback,
+        "accelerator": accel_selection.to_manifest_dict(),
         "resolution": asdict(decision),
         "sources": source_inventory,
         "output": merged_tif.name,
@@ -404,6 +410,7 @@ def consolidate_terrain(
     ras_version: str = "6.6",
     create_hdf: bool = True,
     register_rasmap: bool = True,
+    accelerator: Optional[str] = None,
 ) -> Path:
     """Consolidate project terrains and create a new HEC-RAS terrain HDF.
 
@@ -478,6 +485,7 @@ def consolidate_terrain(
         downsample_factor=downsample_factor,
         target_resolution=target_resolution,
         horizontal_units=horizontal_units,
+        accelerator=accelerator,
     )
 
     # Step 4: Create HEC-RAS terrain HDF (requires RasProcess.exe)
@@ -534,6 +542,7 @@ def consolidate_project_terrains(
     *,
     target_resolutions: Optional[dict[str, float]] = None,
     horizontal_units: str = "Feet",
+    accelerator: Optional[str] = None,
 ) -> dict[str, Path]:
     """Consolidate TIFF members separately for every named project terrain."""
 
@@ -564,6 +573,7 @@ def consolidate_project_terrains(
             horizontal_units=horizontal_units,
             create_hdf=False,
             register_rasmap=False,
+            accelerator=accelerator,
         )
     return outputs
 
@@ -1594,12 +1604,20 @@ def _merge_tifs_terrio(
     bounds: tuple[float, float, float, float],
     resolution: float,
     block_size: int,
+    accelerator: Optional[str] = None,
 ) -> None:
     """One whole-output terrio warp of every source (the gdalwarp painter order)."""
     import terrio
 
     from ras2cng import warp
+    from ras2cng.accelerator import select_accelerator, terrio_gpu_kwargs
 
+    mem = warp.memory_kwargs()
+    selection = select_accelerator(
+        accelerator, target="terrio", max_memory_mib=mem.get("max_memory_mib")
+    )
+    gpu_kw = terrio_gpu_kwargs(selection, terrio.warp, op_name="terrio.warp")
+    mem_kw = {k: v for k, v in mem.items() if k not in gpu_kw}
     result = terrio.warp(
         # Painter order: later sources are drawn over earlier ones, so the
         # first (highest-priority) source goes last.
@@ -1617,7 +1635,8 @@ def _merge_tifs_terrio(
         compress="DEFLATE",
         tile_size=block_size,
         bigtiff=True,
-        **warp.memory_kwargs(),
+        **mem_kw,
+        **gpu_kw,
     )
     del result
 
@@ -1629,6 +1648,7 @@ def _merge_tifs(
     target_resolution: Optional[float] = None,
     block_size: int = 512,
     engine: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> Path:
     """Merge terrain in bounded windows with first-valid-value priority.
 
@@ -1688,6 +1708,7 @@ def _merge_tifs(
                 valid_tifs, output_tif, ref_crs=ref_crs,
                 bounds=(left, bottom, right, top), resolution=resolution,
                 block_size=block_size,
+                accelerator=accelerator,
             )
             from ras2cng.cog import overview_factors as _overview_factors
 
