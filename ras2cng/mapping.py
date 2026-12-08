@@ -84,6 +84,8 @@ class MapResult:
     # or "rasmapper-export", with the ``reason`` for the export and any
     # engine ``fallback``. Absent for unmodified terrains.
     fast_map_terrain_route: dict[str, dict] = field(default_factory=dict)
+    # Active accelerator and GPU adapter provenance (ras2cng.accelerator).
+    accelerator: dict = field(default_factory=dict)
 
 
 # Map type names to RasProcess store_maps variable names
@@ -193,6 +195,8 @@ def generate_result_maps(
     fast_map_terrain_crs_fnv1a64: Optional[str] = None,
     fast_map_shear: bool = True,
     fast_map_boundary_method: Optional[str] = None,
+    fast_map_plan_bundle: Optional[bool] = None,
+    accelerator: Optional[str] = None,
     native_only: bool = False,
 ) -> list[MapResult]:
     """Generate result rasters for plans in a HEC-RAS project.
@@ -358,9 +362,15 @@ def generate_result_maps(
         List of MapResult, one per processed plan
     """
     from ras2cng import fast_map as _fast_map
+    from ras2cng.accelerator import (
+        AcceleratorUnavailableError,
+        resolve_accelerator,
+        select_accelerator,
+    )
     from ras2cng.project import resolve_project_path
 
-    # Validate fast-map options before any project or engine work.
+    # Validate accelerator & fast-map options before any project or engine work.
+    resolved_accelerator = resolve_accelerator(accelerator)
     fast_map_invalid_cells = _fast_map.normalize_invalid_cells(fast_map_invalid_cells)
     fast_map_writer = _fast_map.resolve_product_writer(fast_map_writer)
     fast_map_storage_areas = _fast_map.resolve_storage_areas(fast_map_storage_areas)
@@ -368,6 +378,7 @@ def generate_result_maps(
         fast_map_terrain_crs_fnv1a64
     )
     fast_map_boundary_method = _fast_map.resolve_boundary_method(fast_map_boundary_method)
+    fast_map_plan_bundle = _fast_map.resolve_plan_bundle(fast_map_plan_bundle)
 
     if native_only:
         native_engine = _fast_map.resolve_map_engine(map_engine)
@@ -398,6 +409,19 @@ def generate_result_maps(
     console.print(f"  Profile : {profile}")
 
     engine = _fast_map.resolve_map_engine(map_engine)
+    if engine == _fast_map.FAST_MAP:
+        accel_selection = select_accelerator(
+            resolved_accelerator,
+            target="fast-map",
+        )
+    else:
+        from ras2cng.accelerator import cpu_fallback_selection
+
+        accel_selection = cpu_fallback_selection(
+            resolved_accelerator,
+            target="rasmapper",
+            reason="RAS Mapper mapping engine is CPU-only",
+        )
     terrain_resolver = None
     if engine == _fast_map.FAST_MAP:
         rust_products = ["WSE/Depth"]
@@ -428,6 +452,7 @@ def generate_result_maps(
             effective=fast_map_effective_terrain,
             threads=fast_map_threads,
             max_working_mib=fast_map_memory_mib,
+            accelerator=resolved_accelerator,
         )
     else:
         console.print("  Engine  : RAS Mapper")
@@ -535,12 +560,14 @@ def generate_result_maps(
             plan_id=plan_id,
             plan_number=plan_num,
             output_dir=plan_output,
+            accelerator=accel_selection.to_manifest_dict(),
         )
 
         console.print(f"  [{plan_id}] Generating maps...")
 
         try:
             fast_results: dict[str, list[Path]] = {}
+            direct_cog_types: set[str] = set()
             fast_render = None
             if terrain_resolver is not None:
                 # Scope, engine and render mode first: an out-of-scope plan
@@ -564,6 +591,8 @@ def generate_result_maps(
                 def _fast_group(label, run, types=()):
                     try:
                         produced = run()
+                    except AcceleratorUnavailableError:
+                        raise
                     except Exception as exc:
                         if not fast_map_fallback:
                             raise
@@ -580,6 +609,11 @@ def generate_result_maps(
                     )
                     record = getattr(produced, "invalid_cells", None)
                     writer = getattr(produced, "product_writer", None)
+                    accel_rec = getattr(produced, "accelerator", None)
+                    if accel_rec:
+                        map_result.accelerator = accel_rec
+                    for cog_type in getattr(produced, "direct_cog_types", ()) or ():
+                        direct_cog_types.add(cog_type)
                     for map_type in produced:
                         if record is not None:
                             map_result.invalid_cells[map_type] = record
@@ -649,8 +683,77 @@ def generate_result_maps(
                         *_fast_map.FAST_MAP_DERIVED_TYPES, _fast_map.FAST_MAP_SHEAR,
                         _fast_map.FAST_MAP_BOUNDARY,
                     ))
+                # Single-pass resident-terrain plan-bundle (Phase 3 hook): when
+                # fast-map advertises plan-bundle/1 and >= 2 raster product groups
+                # qualify, render them in one terrain-decode pass instead of 4-6
+                # separate invocations.  Falls back transparently to per-group
+                # calls if unavailable or refused.
+                allow_direct_cog = bool(
+                    convert_cog and not reproject_wgs84 and min_depth <= 0.0
+                )
+                # Explicit --fast-map-writer (rasterio / terrio) bypasses bundle
+                # planning so the per-group path honors the requested writer.
+                bundle_allowed = fast_map_plan_bundle and fast_map_writer in (None, "auto")
+                bundle_types, _ = _fast_map.plan_bundle_plan(
+                    requested_types,
+                    fast_render,
+                    enabled=bundle_allowed,
+                    fast_map_velocity=fast_map_velocity,
+                    fast_map_derived=fast_map_derived,
+                    fast_map_shear=fast_map_shear,
+                    fast_map_whole_simulation=fast_map_whole_simulation,
+                    profile=profile,
+                )
+                if bundle_types:
+                    try:
+                        bundled = _on_terrain(
+                            "plan-bundle",
+                            lambda tif, hdf, kind: _fast_map.map_plan_bundle(
+                                plan_hdf,
+                                tif,
+                                plan_output,
+                                map_types=bundle_types,
+                                render=fast_render,
+                                profile=profile,
+                                threshold=arrival_depth,
+                                threads=fast_map_threads,
+                                timeout=timeout,
+                                max_working_mib=fast_map_memory_mib,
+                                terrain_hdf=hdf,
+                                terrain_kind=kind,
+                                invalid_cells=fast_map_invalid_cells,
+                                accelerator=resolved_accelerator,
+                                direct_cog=allow_direct_cog,
+                            ),
+                        )
+                    except AcceleratorUnavailableError:
+                        raise
+                    except Exception as exc:
+                        console.print(
+                            f"    [yellow]fast-map plan-bundle unavailable[/yellow] "
+                            f"({exc}); falling back to per-group fast-map calls"
+                        )
+                    else:
+                        fast_results.update(bundled)
+                        console.print(
+                            f"    fast-map plan-bundle: {', '.join(bundled)} mapped in single pass"
+                        )
+                        record = getattr(bundled, "invalid_cells", None)
+                        writer = getattr(bundled, "product_writer", None)
+                        accel_rec = getattr(bundled, "accelerator", None)
+                        if accel_rec:
+                            map_result.accelerator = accel_rec
+                        for cog_type in getattr(bundled, "direct_cog_types", ()) or ():
+                            direct_cog_types.add(cog_type)
+                        for map_type in bundled:
+                            if record is not None:
+                                map_result.invalid_cells[map_type] = record
+                            if writer is not None:
+                                map_result.fast_map_writer[map_type] = writer
+
                 if max_profile and any(
-                    t in _fast_map.FAST_MAP_RASTER_TYPES for t in requested_types
+                    t in _fast_map.FAST_MAP_RASTER_TYPES and t not in fast_results
+                    for t in requested_types
                 ):
                     fast_results.update(_fast_group("WSE/Depth", lambda: _on_terrain(
                         "WSE/Depth",
@@ -658,7 +761,7 @@ def generate_result_maps(
                             plan_hdf,
                             tif,
                             plan_output,
-                            map_types=requested_types,
+                            map_types=[t for t in requested_types if t not in fast_results],
                             profile=profile,
                             render=fast_render,
                             threads=fast_map_threads,
@@ -668,9 +771,11 @@ def generate_result_maps(
                             terrain_kind=kind,
                             invalid_cells=fast_map_invalid_cells,
                             product_writer=fast_map_writer,
+                            accelerator=resolved_accelerator,
+                            direct_cog=allow_direct_cog,
                         ),
                     ), types=_fast_map.FAST_MAP_RASTER_TYPES))
-                if max_profile and "velocity" in requested_types:
+                if max_profile and "velocity" in requested_types and "velocity" not in fast_results:
                     velocity_depth, reason = _fast_map.velocity_plan(
                         fast_render, fast_map_velocity
                     )
@@ -692,10 +797,12 @@ def generate_result_maps(
                                 terrain_hdf=hdf,
                                 terrain_kind=kind,
                                 invalid_cells=fast_map_invalid_cells,
+                                accelerator=resolved_accelerator,
                             ),
                         ), types=("velocity",)))
                 derived_types = [
-                    t for t in _fast_map.FAST_MAP_DERIVED_TYPES if t in requested_types
+                    t for t in _fast_map.FAST_MAP_DERIVED_TYPES
+                    if t in requested_types and t not in fast_results
                 ]
                 if max_profile and derived_types:
                     reason = _fast_map.derived_plan(fast_render, fast_map_derived)
@@ -717,9 +824,14 @@ def generate_result_maps(
                                 terrain_hdf=hdf,
                                 terrain_kind=kind,
                                 invalid_cells=fast_map_invalid_cells,
+                                accelerator=resolved_accelerator,
                             ),
                         ), types=derived_types))
-                if max_profile and _fast_map.FAST_MAP_SHEAR in requested_types:
+                if (
+                    max_profile
+                    and _fast_map.FAST_MAP_SHEAR in requested_types
+                    and _fast_map.FAST_MAP_SHEAR not in fast_results
+                ):
                     shear_depth, reason = _fast_map.shear_plan(fast_render, fast_map_shear)
                     if reason is not None:
                         _skip("shear stress", reason, types=(_fast_map.FAST_MAP_SHEAR,))
@@ -739,10 +851,11 @@ def generate_result_maps(
                                 terrain_hdf=hdf,
                                 terrain_kind=kind,
                                 invalid_cells=fast_map_invalid_cells,
+                                accelerator=resolved_accelerator,
                             ),
                         ), types=(_fast_map.FAST_MAP_SHEAR,)))
                 whole_types, whole_notes = _fast_map.whole_simulation_types(
-                    requested_types, fast_render
+                    [t for t in requested_types if t not in fast_results], fast_render
                 )
                 for note in whole_notes if fast_map_whole_simulation else ():
                     _skip("whole simulation", note)
@@ -762,6 +875,7 @@ def generate_result_maps(
                             max_working_mib=fast_map_memory_mib,
                             terrain_kind=kind,
                             invalid_cells=fast_map_invalid_cells,
+                            accelerator=resolved_accelerator,
                         ),
                     ), types=whole_types))
                 if (
@@ -782,12 +896,30 @@ def generate_result_maps(
                             timeout=timeout,
                             max_working_mib=fast_map_memory_mib,
                             invalid_cells=fast_map_invalid_cells,
+                            accelerator=resolved_accelerator,
                         )
                     fast_results.update(_fast_group(
                         "inundation boundary", _boundary, types=(_fast_map.FAST_MAP_BOUNDARY,)
                     ))
 
             rasmapper_types = [t for t in requested_types if t not in fast_results]
+            if rasmapper_types and resolved_accelerator == "gpu_strict":
+                reasons = "; ".join(
+                    f"{t} ({map_result.fast_map_skipped.get(t, 'not mapped by fast-map')})"
+                    for t in rasmapper_types
+                )
+                raise AcceleratorUnavailableError(
+                    "RAS2CNG_ACCELERATOR=gpu_strict cannot fall back to CPU-only RAS Mapper; "
+                    f"unmapped products: {reasons}"
+                )
+            if rasmapper_types and not fast_results:
+                from ras2cng.accelerator import cpu_fallback_selection
+
+                map_result.accelerator = cpu_fallback_selection(
+                    resolved_accelerator,
+                    target="rasmapper",
+                    reason="plan mapped by CPU-only RAS Mapper",
+                ).to_manifest_dict()
             if native_only and rasmapper_types:
                 reasons = "; ".join(
                     f"{t} ({map_result.fast_map_skipped.get(t, 'not mapped by fast-map')})"
@@ -846,11 +978,22 @@ def generate_result_maps(
 
                     # Post-process: reproject to WGS84
                     if reproject_wgs84:
-                        tif_paths = _reproject_tifs(tif_paths, "EPSG:4326")
+                        tif_paths = _reproject_tifs(
+                            tif_paths, "EPSG:4326", accelerator=resolved_accelerator
+                        )
 
                     # Post-process: convert to COG
                     if convert_cog:
-                        tif_paths = _convert_to_cog(tif_paths, map_type=map_type)
+                        tif_paths = _convert_to_cog(
+                            tif_paths,
+                            map_type=map_type,
+                            accelerator=resolved_accelerator,
+                            adopt_existing=(
+                                map_type in direct_cog_types
+                                and not reproject_wgs84
+                                and not (map_type == "depth" and min_depth > 0.0)
+                            ),
+                        )
 
                 if tif_paths:
                     map_result.map_types[map_type] = tif_paths
@@ -862,6 +1005,8 @@ def generate_result_maps(
                 postprocessing_hdf.unlink()
                 console.print(f"    Removed PostProcessing.hdf cache ({size_mb:.0f} MB)")
 
+        except AcceleratorUnavailableError:
+            raise
         except Exception as e:
             error_msg = f"plan {plan_id}: {e}"
             map_result.errors.append(error_msg)
@@ -1378,7 +1523,12 @@ def _apply_depth_threshold(tif_paths: list[Path], min_depth: float) -> list[Path
         return tif_paths
 
 
-def _reproject_tifs(tif_paths: list[Path], target_crs: str) -> list[Path]:
+def _reproject_tifs(
+    tif_paths: list[Path],
+    target_crs: str,
+    *,
+    accelerator: Optional[str] = None,
+) -> list[Path]:
     """Reproject TIFF files to ``target_crs`` (``--reproject-wgs84``).
 
     Outputs are written alongside the originals with a ``_wgs84`` suffix,
@@ -1391,6 +1541,7 @@ def _reproject_tifs(tif_paths: list[Path], target_crs: str) -> list[Path]:
     ``--reproject-wgs84`` delivered nothing; a silent pass-through is exactly
     what must not come back.
     """
+    from ras2cng.accelerator import AcceleratorUnavailableError
     from ras2cng.warp import reproject_path
 
     reprojected = []
@@ -1398,7 +1549,9 @@ def _reproject_tifs(tif_paths: list[Path], target_crs: str) -> list[Path]:
         tif = Path(tif)
         out_path = tif.parent / f"{tif.stem}_wgs84{tif.suffix}"
         try:
-            reproject_path(tif, out_path, target_crs)
+            reproject_path(tif, out_path, target_crs, accelerator=accelerator)
+        except AcceleratorUnavailableError:
+            raise
         except Exception as error:
             raise RuntimeError(
                 f"reprojection of {tif.name} to {target_crs} failed: {error}"
@@ -1432,6 +1585,8 @@ def _convert_to_cog(
     *,
     map_type: Optional[str] = None,
     categorical: Optional[bool] = None,
+    accelerator: Optional[str] = None,
+    adopt_existing: bool = False,
 ) -> list[Path]:
     """Convert one result map to a validated Cloud Optimized GeoTIFF.
 
@@ -1448,6 +1603,7 @@ def _convert_to_cog(
     the mean of their wet contributors, class rasters the mode.
     """
 
+    from ras2cng.accelerator import AcceleratorUnavailableError
     from ras2cng.cog import area_matched_cog, validate_cog
 
     sources = [Path(path) for path in tif_paths]
@@ -1477,6 +1633,8 @@ def _convert_to_cog(
                 cog_path,
                 categorical=categorical,
                 scratch_dir=source.parent,
+                accelerator=accelerator,
+                adopt_existing=adopt_existing,
             )
             validation = validate_cog(cog_path)
             if not validation.valid:
@@ -1490,6 +1648,8 @@ def _convert_to_cog(
                     f"    [yellow]Note:[/yellow] {cog_path.name} fell back to "
                     f"'{report.method}' overviews: {report.fallback_reason}"
                 )
+        except AcceleratorUnavailableError:
+            raise
         except Exception as error:
             raise RuntimeError(
                 f"COG conversion failed for {source}: {error}"

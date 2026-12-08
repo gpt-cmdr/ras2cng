@@ -194,3 +194,17 @@ def test_package_terrain_with_terrio_records_hillshade(tmp_path, monkeypatch):
     assert terrain["hillshade"] is True
     assert terrain["rasterTiler"] == "terrio"
     assert summary.pmtiles_path.is_file()
+
+
+def test_hillshade_scale_for_geographic_and_projected_crs():
+    class _Stub:
+        def __init__(self, crs):
+            self.crs = crs
+
+    assert raster_tiles._hillshade_scale(_Stub("EPSG:4326")) == 111120.0
+    # US survey feet (EPSG:2271) and metres (EPSG:3857) both use 1.0 so
+    # terrio >= 0.10 does not convert horizontal feet to metres under metre-Z assumption.
+    assert raster_tiles._hillshade_scale(_Stub("EPSG:2271")) == 1.0
+    assert raster_tiles._hillshade_scale(_Stub("EPSG:3857")) == 1.0
+    assert raster_tiles._hillshade_scale(_Stub(None)) is None
+    assert raster_tiles._hillshade_scale(_Stub("not-a-crs")) is None

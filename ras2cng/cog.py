@@ -461,23 +461,29 @@ class CogValidation:
     layout_checked: bool = False
 
 
-def _check_layout(path: Path) -> tuple[bool, list[str], list[str]] | None:
+def _check_layout(
+    path: Path, *, require_rio_cogeo: bool = False
+) -> tuple[bool, list[str], list[str]] | None:
     """Run the cloud-optimized layout check; ``None`` when no checker is installed.
 
     terrio's ``validate_cog`` (gpt-cmdr/terrio #10) is preferred when present: it
     ports ``rio_cogeo.cog_validate`` check for check and message for message
     (0 disagreements over 31 files, strict on and off) and reads only the TIFF
     structure.  A file terrio cannot read falls through to rio-cogeo instead of
-    being judged on terrio's word alone.  Both gate on the returned boolean.
+    being judged on terrio's word alone.  When ``require_rio_cogeo=True``,
+    ``rio_cogeo.cog_validate(...)[0]`` is used directly as the hard acceptance
+    gate (e.g. for single-pass COGs written by ``fast-map`` or GPU ``terrio``).
+    Both gate on the returned boolean.
     """
 
-    native = terrio_cog_validator()
-    if native is not None:
-        try:
-            valid, errors, cog_warnings = native(str(path), strict=False)
-            return bool(valid), list(errors), list(cog_warnings)
-        except Exception:
-            pass
+    if not require_rio_cogeo:
+        native = terrio_cog_validator()
+        if native is not None:
+            try:
+                valid, errors, cog_warnings = native(str(path), strict=False)
+                return bool(valid), list(errors), list(cog_warnings)
+            except Exception:
+                pass
     try:
         from rio_cogeo.cogeo import cog_validate
     except ImportError:
@@ -487,7 +493,9 @@ def _check_layout(path: Path) -> tuple[bool, list[str], list[str]] | None:
         return cog_validate(str(path), quiet=True)
 
 
-def validate_cog(path: Path, *, require_mask: bool = True) -> CogValidation:
+def validate_cog(
+    path: Path, *, require_mask: bool = True, require_rio_cogeo: bool = False
+) -> CogValidation:
     """Validate cloud-optimized *layout* and transparent-display readiness.
 
     ``rio_cogeo.cog_validate`` is the only check that establishes layout: a
@@ -505,7 +513,7 @@ def validate_cog(path: Path, *, require_mask: bool = True) -> CogValidation:
     target = Path(path)
     result = CogValidation(path=target, valid=True)
 
-    layout = _check_layout(target)
+    layout = _check_layout(target, require_rio_cogeo=require_rio_cogeo)
     if layout is None:
         result.warnings.append(
             "rio-cogeo is not installed, so cloud-optimized layout was not verified. "
@@ -952,6 +960,12 @@ class OverviewReport:
     #: NaN samples under a numeric nodata, counted as valid (as rasterio's
     #: mask does).  Reported by terrio #23 only; not written as a tag.
     nan_pixels: int | None = None
+    #: Active accelerator (``cpu`` or ``gpu``) and adapter metadata for the
+    #: write pass.  Not written as a TIFF tag so byte/tag equivalence holds.
+    accelerator: str = "cpu"
+    gpu_adapter: str | None = None
+    gpu_backend: str | None = None
+    accelerator_fallback_reason: str | None = None
 
     def as_tags(self) -> dict[str, str]:
         tags = {
@@ -1355,6 +1369,7 @@ def _terrio_area_matched_cog(
     predictor: int | str | None,
     blocksize: int,
     extra_options: Mapping[str, Any],
+    accelerator: str | None = None,
 ) -> OverviewReport | None:
     """Write the area-matched COG with terrio, or return ``None`` to use GDAL.
 
@@ -1375,6 +1390,10 @@ def _terrio_area_matched_cog(
 
     import rasterio
     from rasterio.enums import MaskFlags
+
+    from ras2cng.accelerator import select_accelerator, terrio_gpu_kwargs
+
+    selection = select_accelerator(accelerator, target="terrio")
 
     options = {str(key).upper(): value for key, value in extra_options.items()}
     if any(key not in _TERRIO_COG_OPTIONS for key in options):
@@ -1426,6 +1445,10 @@ def _terrio_area_matched_cog(
         compression=compress,
         lossy_max_z_error=tolerance,
         engine="terrio",
+        accelerator=selection.active,
+        gpu_adapter=selection.gpu_adapter,
+        gpu_backend=selection.gpu_backend,
+        accelerator_fallback_reason=selection.fallback_reason,
     )
     creation = {
         "COMPRESS": compress,
@@ -1453,10 +1476,15 @@ def _terrio_area_matched_cog(
     # quantization step (<= 2 x MAX_Z_ERROR) away from a GDAL-written file;
     # the nodata mask is identical.  Pinned by tests/test_terrio_equivalence.py.
     raster = terrio.open(str(source_path))
+    gpu_kw = terrio_gpu_kwargs(selection, getattr(raster, "write", None), op_name="terrio.Raster.write")
+    if selection.use_gpu and not gpu_kw:
+        report.accelerator = "cpu"
+        report.gpu_adapter = None
+        report.gpu_backend = None
     if writes_report:
         return _terrio_cog_with_report(
             raster, destination, report, creation=creation, categorical=categorical,
-            source_tags=source_tags, band_metadata=band_metadata,
+            source_tags=source_tags, band_metadata=band_metadata, gpu_kwargs=gpu_kw,
         )
     try:
         with atomic_output(destination) as staged:
@@ -1467,6 +1495,7 @@ def _terrio_area_matched_cog(
                 overview_resampling="area_matched_mode" if categorical else "area_matched",
                 metadata={**source_tags, **report.as_tags()},
                 band_metadata=band_metadata,
+                **gpu_kw,
             )
             # terrio >= gpt-cmdr/terrio #18 returns what its writer measured.
             # The tags above are written into the header before that report
@@ -1476,6 +1505,8 @@ def _terrio_area_matched_cog(
             # runs instead.  Older terrio returns None: nothing to check.
             if native_report is not None:
                 _check_terrio_report(native_report, report)
+            if gpu_kw:
+                _gate_single_pass_rio(staged)
     except _TerrioReportMismatch as error:
         warnings.warn(
             f"terrio's overview report disagrees with ras2cng's scan for "
@@ -1496,6 +1527,14 @@ class _TerrioDeclined(RuntimeError):
     """terrio wrote a file the GDAL path labels differently (an empty raster)."""
 
 
+def _gate_single_pass_rio(path: Path) -> None:
+    """Enforce a completed ``rio_cogeo.cog_validate(...)[0]`` acceptance gate."""
+    validation = validate_cog(path, require_mask=True, require_rio_cogeo=True)
+    if not validation.valid or not validation.layout_checked:
+        detail = "; ".join(validation.errors) if validation.errors else "rio-cogeo layout check did not complete"
+        raise _TerrioReportMismatch(f"rio-cogeo rejected single-pass COG: {detail}")
+
+
 def _terrio_cog_with_report(
     raster: Any,
     destination: Path,
@@ -1505,6 +1544,7 @@ def _terrio_cog_with_report(
     categorical: bool,
     source_tags: Mapping[str, str],
     band_metadata: Any,
+    gpu_kwargs: Mapping[str, Any] | None = None,
 ) -> OverviewReport | None:
     """Write with terrio's own report in the default domain; no scan.
 
@@ -1521,6 +1561,7 @@ def _terrio_cog_with_report(
 
     expected = "area_matched_mode" if categorical else "area_matched"
     tags = {k: v for k, v in source_tags.items() if k not in _TERRIO_REPORT_TAGS.values()}
+    extra_gpu = dict(gpu_kwargs or {})
     try:
         with atomic_output(destination) as staged:
             native = raster.write(
@@ -1532,8 +1573,11 @@ def _terrio_cog_with_report(
                 band_metadata=band_metadata,
                 report_metadata=dict(_TERRIO_REPORT_TAGS),
                 area_matched_nan_valid=True,
+                **extra_gpu,
             )
             _check_terrio_written_report(native, report, expected)
+            if extra_gpu:
+                _gate_single_pass_rio(staged)
     except _TerrioDeclined:
         return None
     except _TerrioReportMismatch as error:
@@ -1604,6 +1648,148 @@ def _check_terrio_report(native: Mapping[str, Any], report: OverviewReport) -> N
         raise _TerrioReportMismatch("; ".join(problems))
 
 
+def adopt_area_matched_cog(
+    source_path: Path,
+    destination: Path,
+    *,
+    categorical: bool = False,
+    compress: str = DEFAULT_COMPRESS,
+    blocksize: int = DEFAULT_BLOCKSIZE,
+    lerc_max_z_error: float | None = _USE_DEFAULT_LERC,
+    engine_label: str = "fast-map",
+    accelerator: str = "cpu",
+    gpu_adapter: str | None = None,
+    gpu_backend: str | None = None,
+) -> OverviewReport | None:
+    """Adopt an already-written single-pass area-matched COG without rewriting it.
+
+    Used when ``fast-map`` (``final_format`` with ``overview_resampling="area_matched"``)
+    or ``terrio-clb`` already wrote a publication-ready COG on the first pass.
+    ``rio_cogeo.cog_validate(...)[0]`` is the hard acceptance gate: if layout,
+    mask/CRS, overview tags, blocksize, or compression/LERC tolerance do not
+    match policy, returns ``None`` so :func:`area_matched_cog` runs the normal
+    conversion pass instead.
+    """
+
+    import shutil
+
+    import numpy as np
+    import rasterio
+
+    source_path = Path(source_path)
+    destination = Path(destination)
+    expected_method = "area_matched_mode" if categorical else "area_matched_mean"
+
+    def _check_metadata(candidate: Path) -> tuple[list[int], str, float | None, dict[str, str]] | None:
+        with rasterio.open(candidate) as source:
+            factors = overview_factors(source.width, source.height, blocksize=blocksize)
+            floating_point = np.dtype(source.dtypes[0]).kind == "f"
+            tags = dict(source.tags())
+            img_struct = dict(source.tags(ns="IMAGE_STRUCTURE"))
+            actual_overviews = list(source.overviews(1)) if source.count >= 1 else []
+            block_shapes = list(source.block_shapes) if source.count >= 1 else []
+
+        explicit_lerc = lerc_max_z_error is not _USE_DEFAULT_LERC
+        expected_compress, expected_tolerance = resolve_compression(
+            compress,
+            lerc_max_z_error=DEFAULT_LERC_MAX_Z_ERROR if not explicit_lerc else lerc_max_z_error,
+            categorical=categorical,
+            floating_point=floating_point,
+            explicit=explicit_lerc,
+        )
+
+        # Compare actual overviews against expected factors even when factors is empty.
+        if actual_overviews != factors:
+            return None
+        if factors:
+            if tags.get("overview_method") != expected_method:
+                return None
+        elif tags.get("overview_method") not in {None, "none", expected_method}:
+            return None
+
+        # Verify tiling and structural TIFF compression (never trust default-domain tag alone).
+        if block_shapes:
+            bh, bw = block_shapes[0]
+            if bh != blocksize or bw != blocksize:
+                return None
+        struct_compress = (img_struct.get("COMPRESSION") or "").upper()
+        tag_compress = (tags.get("compression") or "").upper()
+        if not struct_compress or struct_compress != expected_compress.upper():
+            return None
+        if tag_compress and tag_compress != struct_compress:
+            return None
+        if expected_tolerance is not None:
+            raw_tol = tags.get("compression_max_z_error")
+            if raw_tol is None:
+                return None
+            try:
+                if not math.isclose(float(raw_tol), expected_tolerance, rel_tol=1e-6, abs_tol=1e-9):
+                    return None
+            except ValueError:
+                return None
+        elif tags.get("compression_lossy", "").lower() == "true":
+            return None
+        return factors, expected_compress, expected_tolerance, tags
+
+    def _validate_candidate(candidate: Path) -> OverviewReport | None:
+        meta = _check_metadata(candidate)
+        if meta is None:
+            return None
+        factors, expected_compress, expected_tolerance, tags = meta
+
+        # Hard acceptance gate: rio_cogeo.cog_validate(...)[0] + mask + CRS.
+        validation = validate_cog(candidate, require_mask=True, require_rio_cogeo=True)
+        if not validation.valid or not validation.layout_checked:
+            return None
+
+        ratios: list[float] = []
+        if tags.get("overview_area_ratios"):
+            try:
+                ratios = [float(item) for item in tags["overview_area_ratios"].split(",") if item]
+            except ValueError:
+                ratios = []
+        base_valid = 0
+        if tags.get("overview_base_valid_pixels"):
+            try:
+                base_valid = int(tags["overview_base_valid_pixels"])
+            except ValueError:
+                base_valid = 0
+
+        return OverviewReport(
+            method=expected_method if factors else "none",
+            factors=list(factors),
+            base_valid_pixels=base_valid,
+            area_ratios=ratios,
+            compression=expected_compress,
+            lossy_max_z_error=expected_tolerance,
+            engine=engine_label,
+            ratio_source="single-pass",
+            accelerator=accelerator,
+            gpu_adapter=gpu_adapter,
+            gpu_backend=gpu_backend,
+        )
+
+    if source_path.resolve() == destination.resolve():
+        return _validate_candidate(source_path)
+
+    # Preflight metadata before copying to avoid staging incompatible large rasters.
+    if _check_metadata(source_path) is None:
+        return None
+
+    class _AdoptRejected(Exception):
+        pass
+
+    try:
+        with atomic_output(destination) as staged:
+            shutil.copy2(source_path, staged)
+            report = _validate_candidate(staged)
+            if report is None:
+                raise _AdoptRejected()
+    except _AdoptRejected:
+        return None
+    return report
+
+
 def area_matched_cog(
     source_path: Path,
     destination: Path,
@@ -1617,6 +1803,8 @@ def area_matched_cog(
     require_area_matched: bool = False,
     lerc_max_z_error: float | None = _USE_DEFAULT_LERC,
     creation_options: Mapping[str, Any] | None = None,
+    accelerator: str | None = None,
+    adopt_existing: bool = False,
 ) -> OverviewReport:
     """Write ``source_path`` to ``destination`` as a COG with correct overviews.
 
@@ -1632,12 +1820,31 @@ def area_matched_cog(
     artifact's tags so the loss travels with the file.  Pass
     ``lerc_max_z_error=None`` (or set ``RAS2CNG_LERC_MAX_Z_ERROR=off``) for any
     raster whose values feed a downstream calculation rather than a map.
+
+    When ``adopt_existing=True`` and ``source_path`` is already a valid
+    single-pass area-matched COG (verified by ``rio_cogeo.cog_validate(...)[0]``),
+    the redundant VRT + sidecar overview + GDAL rewrite pass is skipped.
     """
 
     from rasterio.shutil import copy as copy_raster
 
+    from ras2cng.accelerator import AcceleratorUnavailableError, resolve_accelerator
+
     source_path = Path(source_path)
     destination = Path(destination)
+    resolved_accel = resolve_accelerator(accelerator)
+    if adopt_existing and resolved_accel != "gpu_strict":
+        adopted = adopt_area_matched_cog(
+            source_path,
+            destination,
+            categorical=categorical,
+            compress=compress,
+            blocksize=blocksize,
+            lerc_max_z_error=lerc_max_z_error,
+        )
+        if adopted is not None:
+            return adopted
+
     if predictor is None:
         # Continuous float -> 3 (measured 16-25% better); class data -> 2
         # (measured 2.4x better on float32, and the only legal choice on int).
@@ -1665,6 +1872,11 @@ def area_matched_cog(
         predictor = None
 
     terrio = terrio_cog_writer() if factors else None
+    if terrio is None and resolved_accel == "gpu_strict":
+        raise AcceleratorUnavailableError(
+            "RAS2CNG_ACCELERATOR=gpu_strict requested for COG creation, but no GPU-capable "
+            "terrio COG writer is available (GDAL fallback is CPU-only)"
+        )
     if terrio is None and factors and cog_engine() == "terrio":
         raise RuntimeError(
             f"{COG_ENGINE_ENV}=terrio, but the installed terrio cannot write area-matched "
@@ -1684,8 +1896,16 @@ def area_matched_cog(
                 predictor=predictor,
                 blocksize=blocksize,
                 extra_options=extra_options,
+                accelerator=accelerator,
             )
+        except AcceleratorUnavailableError:
+            raise
         except Exception as error:
+            if resolve_accelerator(accelerator) == "gpu_strict":
+                raise AcceleratorUnavailableError(
+                    f"RAS2CNG_ACCELERATOR=gpu_strict: terrio COG writer failed for "
+                    f"{destination.name} ({error}); refusing CPU-only GDAL fallback"
+                ) from error
             if cog_engine() == "terrio":
                 raise
             # The GDAL path below writes the same artifact; say why it ran.
@@ -1697,6 +1917,11 @@ def area_matched_cog(
             native = None
         if native is not None:
             return native
+        if resolve_accelerator(accelerator) == "gpu_strict":
+            raise AcceleratorUnavailableError(
+                f"RAS2CNG_ACCELERATOR=gpu_strict: terrio COG writer declined {destination.name}; "
+                "refusing CPU-only GDAL fallback"
+            )
 
     with tempfile.TemporaryDirectory(
         prefix="ras2cng-cog-",

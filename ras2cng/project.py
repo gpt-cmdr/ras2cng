@@ -619,6 +619,7 @@ def archive_project(
     crs: Optional[str] = None,
     archive_engine: Optional[str] = None,
     simplify_tolerance_ft: Optional[float] = None,
+    accelerator: Optional[str] = None,
 ) -> Manifest:
     """Archive a HEC-RAS project to consolidated GeoParquet files.
 
@@ -679,6 +680,15 @@ def archive_project(
             f"Expected one of {sorted(VALID_RESULTS_GEOMETRY_MODES)}"
         )
 
+    from ras2cng.accelerator import (
+        AcceleratorUnavailableError,
+        resolve_accelerator,
+        uma_memory_budget_mib,
+    )
+
+    resolved_accelerator = resolve_accelerator(accelerator)
+    memory_budget = uma_memory_budget_mib()
+
     from ras2cng.archive_direct import (
         DirectArchiveRequired,
         fallback_text,
@@ -724,6 +734,8 @@ def archive_project(
     )
     if not engine.active:
         manifest.schema_version = PYTHON_PATH_SCHEMA_VERSION
+
+    accelerator_stages: dict[str, dict] = {}
 
     # -----------------------------------------------------------------
     # Step 1: Export geometry from all geometry files (consolidated)
@@ -923,13 +935,23 @@ def archive_project(
                     # system gdal_translate new enough to have the COG driver, and
                     # falls back gracefully (with the reason tagged) on terrains
                     # past the in-memory ceiling.
-                    area_matched_cog(
+                    report = area_matched_cog(
                         tif,
                         cog_path,
                         predictor="YES",
                         scratch_dir=cog_out_dir,
                         creation_options=TERRAIN_CREATION_OPTIONS,
+                        accelerator=resolved_accelerator,
                     )
+                    stage_entry: dict[str, object] = {
+                        "requested": resolved_accelerator,
+                        "active": report.accelerator,
+                        "adapter": report.gpu_adapter,
+                        "backend": report.gpu_backend,
+                    }
+                    if report.accelerator_fallback_reason:
+                        stage_entry["fallback_reason"] = report.accelerator_fallback_reason
+                    accelerator_stages[f"terrain_cog:{cog_path.relative_to(output_dir).as_posix()}"] = stage_entry
                     terrain_crs = _tif_crs(tif)
                     manifest.add_terrain_entry(ManifestTerrainEntry(
                         source_file=_terrain_source_file(tif, project_dir),
@@ -938,6 +960,8 @@ def archive_project(
                         crs=terrain_crs,
                     ))
                     console.print(f"  {tif.name} -> {cog_path.name}")
+                except AcceleratorUnavailableError:
+                    raise
                 except Exception as e:
                     console.print(f"  [yellow]Warning:[/yellow] COG conversion failed for {tif.name}: {e}")
                     if not skip_errors:
@@ -1361,6 +1385,7 @@ def archive_project(
                 terrain_out,
                 target_resolutions=terrain_target_resolutions,
                 horizontal_units=horizontal_units,
+                accelerator=resolved_accelerator,
             )
 
             for terrain_source_name, consolidated_path in consolidated_paths.items():
@@ -1371,19 +1396,31 @@ def archive_project(
                 cog_path = terrain_out / f"{consolidated_path.stem}_cog.tif"
                 provenance_path = terrain_out / f"{consolidated_path.stem.removesuffix('_merged')}_terrain-provenance.json"
                 try:
-                    area_matched_cog(
+                    report = area_matched_cog(
                         consolidated_path,
                         cog_path,
                         predictor="YES",
                         scratch_dir=terrain_out,
                         creation_options=TERRAIN_CREATION_OPTIONS,
+                        accelerator=resolved_accelerator,
                     )
+                    stage_entry = {
+                        "requested": resolved_accelerator,
+                        "active": report.accelerator,
+                        "adapter": report.gpu_adapter,
+                        "backend": report.gpu_backend,
+                    }
+                    if report.accelerator_fallback_reason:
+                        stage_entry["fallback_reason"] = report.accelerator_fallback_reason
+                    accelerator_stages[f"consolidate_terrain:{cog_path.relative_to(output_dir).as_posix()}"] = stage_entry
                     terrain_crs = _tif_crs(consolidated_path)
                     provenance = (
                         json.loads(provenance_path.read_text(encoding="utf-8"))
                         if provenance_path.is_file()
                         else {}
                     )
+                    if provenance.get("accelerator"):
+                        accelerator_stages[f"terrain_merge:{terrain_source_name}"] = provenance["accelerator"]
                     resolution = provenance.get("resolution") or {}
                     manifest.add_terrain_entry(ManifestTerrainEntry(
                         source_file=terrain_source_name,
@@ -1410,6 +1447,8 @@ def archive_project(
                         authoritative=True,
                     ))
                     console.print(f"  {terrain_source_name} -> {cog_path.name}")
+                except AcceleratorUnavailableError:
+                    raise
                 except Exception as e:
                     console.print(
                         f"  [yellow]Warning:[/yellow] COG conversion of "
@@ -1417,6 +1456,8 @@ def archive_project(
                     )
                     if not skip_errors:
                         raise
+        except AcceleratorUnavailableError:
+            raise
         except Exception as e:
             console.print(f"  [yellow]Warning:[/yellow] Terrain consolidation failed: {e}")
             if not skip_errors:
@@ -1442,9 +1483,12 @@ def archive_project(
                 ras_version=ras_version,
                 rasprocess_path=rasprocess_path,
                 skip_errors=skip_errors,
+                accelerator=resolved_accelerator,
             )
 
             for mr in map_results_list:
+                if mr.accelerator:
+                    accelerator_stages[f"map_{mr.plan_id}"] = mr.accelerator
                 raster_list = []
                 for map_type, paths in mr.map_types.items():
                     for p in paths:
@@ -1459,6 +1503,8 @@ def archive_project(
                     profile="Max",
                     rasters=raster_list,
                 ))
+        except AcceleratorUnavailableError:
+            raise
         except Exception as e:
             console.print(f"  [yellow]Warning:[/yellow] Map generation failed: {e}")
             if not skip_errors:
@@ -1504,6 +1550,40 @@ def archive_project(
             console.print(f"  [yellow]Warning:[/yellow] Spatial post-processing failed: {e}")
             if not skip_errors:
                 raise
+
+    if accelerator_stages or resolved_accelerator != "cpu":
+        active_modes = [
+            str(stage.get("accelerator") or stage.get("active"))
+            for stage in accelerator_stages.values()
+            if stage.get("accelerator") or stage.get("active")
+        ]
+        active = "gpu" if "gpu" in active_modes else "cpu"
+        # Pick adapter and backend together from a single stage so summary fields
+        # never mix metadata from two different accelerator backends.
+        gpu_stage = next(
+            (
+                stage
+                for stage in accelerator_stages.values()
+                if (stage.get("accelerator") or stage.get("active")) == "gpu"
+                and (stage.get("gpu_adapter") or stage.get("adapter") or stage.get("gpu_backend") or stage.get("backend"))
+            ),
+            None,
+        )
+        adapter = (gpu_stage.get("gpu_adapter") or gpu_stage.get("adapter")) if gpu_stage else None
+        backend_name = (gpu_stage.get("gpu_backend") or gpu_stage.get("backend")) if gpu_stage else None
+        accel_record: dict[str, object] = {
+            "requested": resolved_accelerator,
+            "accelerator": active,
+        }
+        if adapter:
+            accel_record["gpu_adapter"] = adapter
+        if backend_name:
+            accel_record["gpu_backend"] = backend_name
+        if memory_budget is not None:
+            accel_record["max_memory_mib"] = memory_budget
+        if accelerator_stages:
+            accel_record["stages"] = accelerator_stages
+        manifest.accelerator = accel_record
 
     # -----------------------------------------------------------------
     # Write manifest

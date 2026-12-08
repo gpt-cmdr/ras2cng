@@ -18,7 +18,18 @@ __author__ = "CLB Engineering Corporation"
 # LWI webmap) import these directly so the overview method, CRS safety rule,
 # validation gate, and atomic-write pattern are inherited from one place rather
 # than re-derived per pipeline.
+from ras2cng.accelerator import (
+    ACCELERATOR_ENV,
+    AcceleratorSelection,
+    AcceleratorUnavailableError,
+    accelerator_options,
+    fast_map_gpu_info,
+    resolve_accelerator,
+    select_accelerator,
+    terrio_gpu_info,
+)
 from ras2cng.cog import (
+    adopt_area_matched_cog,
     area_matched_cog,
     assert_plausible_wgs84_bounds,
     assert_valid_cog,
@@ -178,7 +189,17 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    # Accelerator contract & capability detection
+    "ACCELERATOR_ENV",
+    "AcceleratorSelection",
+    "AcceleratorUnavailableError",
+    "accelerator_options",
+    "fast_map_gpu_info",
+    "resolve_accelerator",
+    "select_accelerator",
+    "terrio_gpu_info",
     # Cloud-optimized raster policy (shared with downstream pipelines)
+    "adopt_area_matched_cog",
     "area_matched_cog",
     "assert_plausible_wgs84_bounds",
     "assert_valid_cog",

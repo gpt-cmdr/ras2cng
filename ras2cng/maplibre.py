@@ -1136,6 +1136,8 @@ def _render_raster_pmtiles(
     kind: str = "result",
     hillshade: bool = False,
     backend: str | None = None,
+    accelerator: str | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> int:
     """Render a numeric COG to transparent PNG PMTiles.
 
@@ -1173,8 +1175,27 @@ def _render_raster_pmtiles(
                 hillshade=hillshade,
                 name=prefix,
                 scratch_dir=Path(temporary),
+                accelerator=accelerator,
+                provenance=provenance,
             )
         return selected_max_zoom
+
+    from ras2cng.accelerator import cpu_fallback_selection
+
+    gdal_selection = cpu_fallback_selection(
+        accelerator,
+        target="gdal",
+        reason=(
+            "GDAL raster PMTiles backend has no GPU support; "
+            "use RAS2CNG_RASTER_TILER=terrio with a GPU-capable terrio build."
+        ),
+    )
+    if provenance is not None:
+        provenance.update(
+            path="gdal",
+            overview_resampling="AVERAGE",
+            accelerator=gdal_selection.to_viewer_dict(),
+        )
 
     if hillshade:
         LOGGER.warning(
@@ -1284,6 +1305,7 @@ def package_maplibre_terrain(
     scratch_dir: Path | None = None,
     overwrite: bool = False,
     hillshade: bool = True,
+    accelerator: str | None = None,
 ) -> TerrainPackageSummary:
     """Add a RAS-styled, queryable terrain PMTiles layer to a viewer bundle.
 
@@ -1335,6 +1357,7 @@ def package_maplibre_terrain(
         raise FileExistsError(f"Terrain PMTiles already exists: {output}")
     source_href = source_cog or _relative_href(cog_path, viewer_dir)
 
+    render_provenance: dict[str, Any] = {}
     selected_max_zoom = _render_raster_pmtiles(
         cog_path,
         output,
@@ -1345,6 +1368,8 @@ def package_maplibre_terrain(
         kind="terrain",
         hillshade=hillshade,
         backend=backend,
+        accelerator=accelerator,
+        provenance=render_provenance,
     )
 
     terrain_tileset = {
@@ -1363,6 +1388,8 @@ def package_maplibre_terrain(
         "ramp": "stretched",
         "hillshade": bool(hillshade and backend == raster_tiles.TERRIO),
         "rasterTiler": backend,
+        **({"rasterTilerPath": render_provenance["path"]} if render_provenance.get("path") else {}),
+        **({"accelerator": render_provenance["accelerator"]} if render_provenance.get("accelerator") else {}),
         "domainPolicy": "fixed",
         "sourceKind": "terrain",
         "legend": {
@@ -1419,6 +1446,7 @@ def package_maplibre_stored_map(
     max_zoom: int | None = None,
     scratch_dir: Path | None = None,
     overwrite: bool = False,
+    accelerator: str | None = None,
 ) -> RasterPackageSummary:
     """Publish one RASMapper Stored Map as display PMTiles plus numeric COG.
 
@@ -1449,6 +1477,7 @@ def package_maplibre_stored_map(
         max_zoom=max_zoom,
         scratch_dir=scratch_dir,
         overwrite=overwrite,
+        accelerator=accelerator,
         source_kind="stored-map",
         provenance=provenance,
         result_kind="rasmapper_stored_map",
@@ -1637,6 +1666,7 @@ def package_maplibre_calculated_map(
     max_zoom: int | None = None,
     scratch_dir: Path | None = None,
     overwrite: bool = False,
+    accelerator: str | None = None,
 ) -> RasterPackageSummary:
     """Publish a controlled recipe output under a plan's Calculated Layers."""
 
@@ -1685,6 +1715,7 @@ def package_maplibre_calculated_map(
         max_zoom=max_zoom,
         scratch_dir=scratch_dir,
         overwrite=overwrite,
+        accelerator=accelerator,
         source_kind="calculated",
         provenance=provenance,
         result_kind="calculated_raster",
@@ -1710,6 +1741,7 @@ def _package_maplibre_numeric_raster(
     max_zoom: int | None,
     scratch_dir: Path | None,
     overwrite: bool,
+    accelerator: str | None = None,
     source_kind: str,
     provenance: Mapping[str, Any],
     result_kind: str,
@@ -1775,6 +1807,7 @@ def _package_maplibre_numeric_raster(
         legend["preset"] = preset
         legend["colors"] = colors
 
+    render_provenance: dict[str, Any] = {}
     selected_max_zoom = _render_raster_pmtiles(
         cog_path,
         output,
@@ -1784,6 +1817,8 @@ def _package_maplibre_numeric_raster(
         prefix=layer_id,
         kind="result",
         backend=backend,
+        accelerator=accelerator,
+        provenance=render_provenance,
     )
 
     stored_map: dict[str, Any] = {
@@ -1821,6 +1856,9 @@ def _package_maplibre_numeric_raster(
         "maxzoom": selected_max_zoom,
         "rasterStats": stats,
         "ramp": legend_mode,
+        "rasterTiler": backend,
+        **({"rasterTilerPath": render_provenance["path"]} if render_provenance.get("path") else {}),
+        **({"accelerator": render_provenance["accelerator"]} if render_provenance.get("accelerator") else {}),
         "domainPolicy": domain_policy,
         "sourceKind": source_kind,
         "legend": legend_record,

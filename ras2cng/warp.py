@@ -111,14 +111,30 @@ def _wkt(crs: Any) -> str:
     return CRS.from_user_input(crs).to_wkt()
 
 
-def _reproject_terrio(src: Path, dst: Path, dst_crs: Any, resampling: str) -> None:
+def _reproject_terrio(
+    src: Path,
+    dst: Path,
+    dst_crs: Any,
+    resampling: str,
+    *,
+    accelerator: Optional[str] = None,
+) -> None:
     import terrio
 
+    from ras2cng.accelerator import select_accelerator, terrio_gpu_kwargs
+
+    mem = memory_kwargs()
+    selection = select_accelerator(
+        accelerator, target="terrio", max_memory_mib=mem.get("max_memory_mib")
+    )
+    gpu_kw = terrio_gpu_kwargs(selection, terrio.warp, op_name="terrio.warp")
+    mem_kw = {k: v for k, v in mem.items() if k not in gpu_kw}
     result = terrio.warp(
         str(src), dst=str(dst), t_srs=_wkt(dst_crs), resampling=resampling,
         # Never read source overviews: rasterio does not (see the module notes).
         overview="NONE",
-        **memory_kwargs(),
+        **mem_kw,
+        **gpu_kw,
     )
     del result  # a lazily opened raster; release the file before it is used
 
@@ -157,6 +173,7 @@ def reproject_path(
     *,
     resampling: str = "bilinear",
     engine: Optional[str] = None,
+    accelerator: Optional[str] = None,
 ) -> str:
     """Reproject ``src`` to ``dst`` in ``dst_crs``; return the engine used.
 
@@ -169,8 +186,11 @@ def reproject_path(
     """
     import rasterio
 
+    from ras2cng.accelerator import AcceleratorUnavailableError, resolve_accelerator
+
     src, dst = Path(src), Path(dst)
     choice = resolve_reproject_engine(engine)
+    resolved_accel = resolve_accelerator(accelerator)
     with rasterio.open(src) as source:
         if source.crs is None:
             raise ValueError(f"{src.name} has no CRS; it cannot be reprojected")
@@ -181,17 +201,31 @@ def reproject_path(
             "path (the CLB terrio build; see the Engine installs notes)"
         )
     if choice in (AUTO, TERRIO) and terrio_warp_supported():
+        from ras2cng.cog import atomic_output
+
         try:
-            _reproject_terrio(src, dst, dst_crs, resampling)
+            with atomic_output(dst, suffix=dst.suffix or ".tif") as staged:
+                _reproject_terrio(src, staged, dst_crs, resampling, accelerator=accelerator)
             return TERRIO
+        except AcceleratorUnavailableError:
+            raise
         except Exception as exc:
+            if resolved_accel == "gpu_strict":
+                raise AcceleratorUnavailableError(
+                    f"RAS2CNG_ACCELERATOR=gpu_strict: terrio.warp failed for {src.name} "
+                    f"({exc}); refusing CPU-only rasterio fallback"
+                ) from exc
             if choice == TERRIO:
                 raise
-            dst.unlink(missing_ok=True)
             warnings.warn(
                 f"terrio could not reproject {src.name} ({exc}); using rasterio",
                 RuntimeWarning,
                 stacklevel=2,
             )
+    elif resolved_accel == "gpu_strict":
+        raise AcceleratorUnavailableError(
+            "RAS2CNG_ACCELERATOR=gpu_strict requested for raster reprojection, "
+            "but streaming GPU-capable terrio.warp is not available"
+        )
     _reproject_rasterio(src, dst, dst_crs, resampling)
     return RASTERIO
