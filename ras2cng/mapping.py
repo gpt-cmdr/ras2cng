@@ -435,7 +435,7 @@ def generate_result_maps(
         if fast_map_boundary:
             rust_products.append("inundation boundary")
         if fast_map_storage_areas:
-            rust_products.append("storage areas (opt-in)")
+            rust_products.append("storage areas")
         console.print(
             f"  Engine  : fast-map (Rust) for {', '.join(rust_products)} on pure 2D "
             "models (FIM library scope) where the installed engine is qualified; "
