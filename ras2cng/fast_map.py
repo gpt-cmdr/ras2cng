@@ -21,20 +21,19 @@ produced each map type and ``MapResult.fast_map_terrain`` the terrain used.
 
 * **Pure 2D models.** ``RasFim.validate_2d_model`` rejects any model with 1D
   river reaches or cross sections. Pipe networks are permitted.
-* **Storage areas: opt-in** (fast-map 0.12 #18, ras-commander 0.113 #757;
+* **Storage areas: default** (fast-map 0.12 #18, ras-commander 0.113 #757;
   engine capability ``storage-area-level-pool/1``,
-  :func:`storage_areas_supported`). Standalone storage areas are drawn as RAS
-  Mapper level pools in WSE/Depth (every render mode) and arrival time /
-  percent inundated: 0 mask and 0 float32 bit differences against native
-  HEC-RAS 7.0.1 on Bald Eagle p07 and p04. **Not a default** (user decision
-  2026-10-31) until it is faster than RAS Mapper: on p07, WSE + Depth took
-  18.7 s against RAS Mapper's 12.2 s. By default a plan with storage areas
-  goes wholly to RAS Mapper; ``fast_map_storage_areas=True``
-  (``--fast-map-storage-areas``, ``RAS2CNG_FAST_MAP_STORAGE_AREAS=1``) maps
-  it in Rust, which is how to map such plans without HEC-RAS (Linux, FIM
-  batches). Velocity, the derived products, duration and the boundary are
-  not qualified with storage areas, so even then they stay on RAS Mapper.
-  Without the capability the whole plan goes to RAS Mapper.
+  :func:`storage_areas_supported`; promoted to default 2026-12-09). Standalone
+  storage areas are drawn as RAS Mapper level pools in WSE/Depth (every render
+  mode) and arrival time / percent inundated: 0 mask and 0 float32 bit
+  differences against native HEC-RAS 7.0.1 on Bald Eagle p07 and p04, and
+  faster than RAS Mapper on p07 WSE + Depth (3.01 s on fast-map 0.18.0 /
+  5.65 s on fast-map 0.23.0 vs RAS Mapper's 12.2 s). Opt out with
+  ``fast_map_storage_areas=False`` (``--no-fast-map-storage-areas``,
+  ``RAS2CNG_FAST_MAP_STORAGE_AREAS=0``) to send storage-area plans wholly to
+  RAS Mapper. Velocity, the derived products, duration and the boundary are
+  not qualified with storage areas, so they stay on RAS Mapper. Without the
+  capability the whole plan goes to RAS Mapper.
 * **WSE and Depth, Max profile.** ras-commander's comparison found identical
   float32 values and masks on five eBFE / example models, 1.2-7.3x faster.
   Render modes ``horizontal``, ``sloping`` and ``slopingPretty`` (with the
@@ -223,11 +222,12 @@ FAST_MAP_SHEAR_RENDER_MODES = ("horizontal", "sloping")
 # admits each in-flight time against max_working_mib.
 DERIVED_MAX_INFLIGHT = 3
 STORAGE_AREA_METHOD = "storage-area-level-pool/1"
-# Storage-area level pools are opt-in (user decision 2026-10-31): p07 WSE +
-# Depth took 18.7 s in Rust against 12.2 s in RAS Mapper. See
-# resolve_storage_areas().
+# Storage-area level pools are on by default (user decision 2026-12-09):
+# Bald Eagle p07 WSE + Depth measured 3.01 s on fast-map 0.18.0 and 5.65 s on
+# fast-map 0.23.0 against 12.2 s in RAS Mapper, with 0 mask / 0 bit diffs.
+# Opt out via --no-fast-map-storage-areas or RAS2CNG_FAST_MAP_STORAGE_AREAS=0.
 STORAGE_AREAS_ENV = "RAS2CNG_FAST_MAP_STORAGE_AREAS"
-STORAGE_AREAS_DEFAULT = False
+STORAGE_AREAS_DEFAULT = True
 FAST_MAP_WHOLE_SIMULATION_MANIFEST = "fast_map_whole_simulation_manifest.json"
 # How fast-map got its terrain, recorded per product in MapResult.fast_map_terrain.
 TERRAIN_SUPPLIED = "supplied"
@@ -992,7 +992,7 @@ def resolve_storage_areas(value: Optional[bool] = None) -> bool:
     """Whether fast-map may draw storage areas; ``None`` reads the env var.
 
     ``RAS2CNG_FAST_MAP_STORAGE_AREAS`` accepts 1/true/yes/on and
-    0/false/no/off. Unset means :data:`STORAGE_AREAS_DEFAULT` (off).
+    0/false/no/off. Unset means :data:`STORAGE_AREAS_DEFAULT` (on).
     """
     if value is not None:
         return bool(value)
@@ -1658,11 +1658,13 @@ def plan_terrain_hdf(plan_hdf: Path, project_dir: Path) -> Optional[Path]:
     return path if path.is_absolute() else (Path(project_dir) / path).resolve()
 
 
-def _check_scope(RasFim: Any, plan_hdf: Path, storage_areas_enabled: bool = False) -> int:
+def _check_scope(
+    RasFim: Any, plan_hdf: Path, storage_areas_enabled: bool = STORAGE_AREAS_DEFAULT
+) -> int:
     """Return the plan's storage-area count; raise when out of fast-map scope.
 
     Raises :class:`FastMapUnavailable` for 1D elements, a missing engine,
-    storage areas without the opt-in (``storage_areas_enabled``, see
+    storage areas when disabled (``storage_areas_enabled=False``, see
     :func:`resolve_storage_areas`), or storage areas on an installation
     without level-pool surfaces (:func:`storage_areas_supported`).
     """
@@ -1677,8 +1679,9 @@ def _check_scope(RasFim: Any, plan_hdf: Path, storage_areas_enabled: bool = Fals
     if storage_areas and not storage_areas_enabled:
         raise FastMapUnavailable(
             f"model has {storage_areas} storage area(s); fast-map storage-area mapping is "
-            "opt-in until it is faster than RAS Mapper (--fast-map-storage-areas or "
-            f"{STORAGE_AREAS_ENV}=1 maps them in Rust as level pools)"
+            "disabled (--no-fast-map-storage-areas or "
+            f"{STORAGE_AREAS_ENV}=0; pass --fast-map-storage-areas or "
+            f"{STORAGE_AREAS_ENV}=1 to map them in Rust as level pools)"
         )
     if storage_areas and not storage_areas_supported():
         raise FastMapUnavailable(
@@ -1698,9 +1701,9 @@ def preflight(
     """Check a plan is fast-map's before any terrain work; return its render.
 
     Raises :class:`FastMapUnavailable` when RasFim or the engine is missing,
-    the model has 1D elements, storage areas without the opt-in
+    the model has 1D elements, storage areas when disabled
     (``storage_areas``; ``None`` reads ``RAS2CNG_FAST_MAP_STORAGE_AREAS``,
-    default off) or that the engine cannot draw, or no render mode is set.
+    default on) or that the engine cannot draw, or no render mode is set.
     These are cheap HDF/XML reads, so an out-of-scope plan never triggers a
     terrain export before it goes to RAS Mapper. The returned render also
     carries ``storage_areas`` (the count the engine will draw as level pools),

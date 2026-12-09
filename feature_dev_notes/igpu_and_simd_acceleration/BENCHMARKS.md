@@ -46,13 +46,16 @@ With `archive_direct`, the `p18` plan results GeoParquet (`7` native summary lay
 
 **Takeaway:** Time-series reductions (`map_derived` 275.2 s + `map_whole_simulation` 22.3 s) dominate 94.9% of full-plan mapping time on multi-timestep plans, while single-profile calls repeat terrain/geometry/ownership setup across 4–6 subprocess invocations. The capability-detected Phase 3 hook (`fast_map.plan_bundle_plan` / `fast_map.map_plan_bundle` wired in `mapping.py`) is staged to collapse invocations 1–5 into a single resident-terrain `plan-bundle/1` session as soon as `ras-commander-fast-map` exposes it.
 
-### 2B. Bald Eagle `p07` Storage-Area Opt-In Benchmark (`Reservoir Pool`, 700,555 px, `5,937 × 4,070`)
+### 2B. Bald Eagle `p07` Storage-Area Promotion Benchmark (`Reservoir Pool`, 700,555 px, `5,937 × 4,070`)
 
 | Plan & Product | Engine / Mode | Total (s) | Engine (s) | `storage_areas.prepare` (s) | `storage_render` (s) | `stream` (s) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `p07` `WSE (Max)` + `Depth (Max)` | `fast-map 0.18.0` (`storage_areas=True`) | **3.007** | 1.945 | 0.228 | 0.0044 | 1.044 |
+| `p07` `WSE (Max)` + `Depth (Max)` | `fast-map 0.23.0` (`Terrain50` 2-source effective terrain) | **5.650** | — | — | — | — |
+| `p07` `Arrival Time` + `Percent Inundated` | `fast-map 0.23.0` (`Terrain50` 2-source effective terrain) | **58.198** | — | — | — | — |
+| `Terrain50` `build_effective_terrain` (2-source) | `fast-map 0.23.0` (`364.91 MB`) | **21.517** | — | — | — | — |
 
-`fast-map` `WSE + Depth` on `p07` already runs in **3.01 s** on `CLB-08`. `STORAGE_AREAS_DEFAULT` remains `False` (opt-in) pending full multi-product (`arrival_time` + `percent_inundated`) and `p04` qualification against RAS Mapper across CLB 11th Gen fleet machines.
+`fast-map` `WSE + Depth` on `p07` runs **2.2–4.1× faster than RAS Mapper (`12.2 s`)** on `CLB-08`. `STORAGE_AREAS_DEFAULT` has been promoted to `True` (user decision 2026-12-09; opt out via `--no-fast-map-storage-areas` / `RAS2CNG_FAST_MAP_STORAGE_AREAS=0`).
 
 ---
 
@@ -133,4 +136,4 @@ Inspected in `H:\CLB-Repos\terrio-clb` against fetched upstream tags:
 | **Phase 0** | Complete end-to-end profiling on `CLB-08` across all 5 stages (stock PyPI + `terrio-clb` fork) | Run Kill-Test 0A on `CLB01` (UHD 750) & `CLB09` (P750) once `terrio-clb` GPU wheel lands |
 | **Phase 1** | `ras2cng/accelerator.py`, `RAS2CNG_ACCELERATOR` / `--accelerator` (default `"cpu"`), UMA `RAS2CNG_TERRIO_MAX_MEMORY_MIB`, manifest & `MapResult` provenance | Upstream `terrio.gpu_info()` and `RasFim.get_engine_info()["gpu_acceleration"]` |
 | **Phase 2** | Single-pass `terrio` COG + `adopt_area_matched_cog` (`rio-cogeo` hard gate), fused zero-temp-file `_render_fused` + streaming GPU kwargs in `raster_tiles.py`, GPU warp hooks in `warp.py` & `terrain.py` | Upstream `terrio-clb` `raster_tiles_from_source` / GPU `dem` & `warp` |
-| **Phase 3** | Capability-detected `fast_map.plan_bundle_plan` / `map_plan_bundle` + `final_format` area-matched COG wire spec + UMA memory cap; `fast_map_storage_areas` default stays `False` | Upstream `fast-map` `plan-bundle/1`, `final_format` `area_matched`, and `p07`/`p04` storage-area promotion sign-off |
+| **Phase 3** | Capability-detected `fast_map.plan_bundle_plan` / `map_plan_bundle` + `final_format` area-matched COG wire spec + UMA memory cap; `STORAGE_AREAS_DEFAULT = True` (promoted 2026-12-09) | Upstream `fast-map` `plan-bundle/1` and `final_format` `area_matched` |

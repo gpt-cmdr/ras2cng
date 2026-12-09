@@ -75,7 +75,7 @@ class MapResult:
     # "native" (terrio LZW, in the engine) or "rasterio".
     fast_map_writer: dict[str, str] = field(default_factory=dict)
     # With the fast-map engine, why a map type went to RAS Mapper instead
-    # (e.g. storage areas without --fast-map-storage-areas, 1D elements, a
+    # (e.g. storage areas with --no-fast-map-storage-areas, 1D elements, a
     # non-Max profile). Empty under --engine rasmapper.
     fast_map_skipped: dict[str, str] = field(default_factory=dict)
     # For fast-map products on a modified terrain, the routing decision
@@ -322,12 +322,11 @@ def generate_result_maps(
             ``MapResult.fast_map_terrain_route``). False skips it.
         fast_map_storage_areas: Map plans with storage areas in Rust, drawing
             them as RAS Mapper level pools (WSE/Depth, arrival time, percent
-            inundated; qualified 0/0 on Bald Eagle p07/p04). **Opt-in**: it
-            is slower than RAS Mapper today (p07 WSE + Depth 18.7 s vs
-            12.2 s), so by default (``None`` reads
-            ``RAS2CNG_FAST_MAP_STORAGE_AREAS``, else off) such plans go wholly
-            to RAS Mapper, and ``MapResult.fast_map_skipped`` says why. Use it
-            to map storage-area plans without HEC-RAS (Linux, FIM batches).
+            inundated; qualified 0/0 on Bald Eagle p07/p04). On by default
+            (``None`` reads ``RAS2CNG_FAST_MAP_STORAGE_AREAS``, else on);
+            pass ``False`` (or ``RAS2CNG_FAST_MAP_STORAGE_AREAS=0``) to send
+            storage-area plans wholly to RAS Mapper, with the reason recorded
+            in ``MapResult.fast_map_skipped``.
         fast_map_terrain_crs_fnv1a64: For Rust inundation boundaries only:
             the engine's WKT hash (``crs_wkt_fnv1a64``) of the boundary
             terrain TIFF, accepted when the engine cannot identify the
@@ -436,7 +435,7 @@ def generate_result_maps(
         if fast_map_boundary:
             rust_products.append("inundation boundary")
         if fast_map_storage_areas:
-            rust_products.append("storage areas (opt-in)")
+            rust_products.append("storage areas")
         console.print(
             f"  Engine  : fast-map (Rust) for {', '.join(rust_products)} on pure 2D "
             "models (FIM library scope) where the installed engine is qualified; "

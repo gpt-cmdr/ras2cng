@@ -369,10 +369,10 @@ def test_raster_tiles_fused_zero_temp_file_hook(tmp_path: Path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_storage_areas_default_remains_false():
-    assert fast_map.STORAGE_AREAS_DEFAULT is False
-    assert fast_map.resolve_storage_areas(None) is False
-    assert fast_map.resolve_storage_areas(True) is True
+def test_storage_areas_default_is_true():
+    assert fast_map.STORAGE_AREAS_DEFAULT is True
+    assert fast_map.resolve_storage_areas(None) is True
+    assert fast_map.resolve_storage_areas(False) is False
 
 
 def test_plan_bundle_capability_and_qualification(monkeypatch):

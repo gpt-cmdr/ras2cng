@@ -135,27 +135,30 @@ def test_scope_accepts_storage_areas_only_with_the_capability(fim, tmp_path, mon
 
 
 @patch("ras_commander.RasFim")
-def test_storage_areas_are_opt_in_even_with_the_capability(fim, tmp_path, monkeypatch):
-    """User decision 2026-10-31: not a default until faster than RAS Mapper."""
+def test_storage_areas_default_on_and_can_opt_out(fim, tmp_path, monkeypatch):
+    """User decision 2026-12-09: storage areas default on when supported; opt-out via False."""
     monkeypatch.setattr(fast_map, "storage_areas_supported", lambda: True)
     fim.validate_2d_model.return_value = {"storage_areas": 1}
-    with pytest.raises(fast_map.FastMapUnavailable, match="opt-in.*--fast-map-storage-areas"):
-        fast_map._check_scope(fim, tmp_path / "x.p01.hdf")
+    assert fast_map._check_scope(fim, tmp_path / "x.p01.hdf") == 1
+    with pytest.raises(fast_map.FastMapUnavailable, match="disabled.*--no-fast-map-storage-areas"):
+        fast_map._check_scope(fim, tmp_path / "x.p01.hdf", False)
     fim.validate_2d_model.return_value = {"storage_areas": 0}
-    assert fast_map._check_scope(fim, tmp_path / "x.p01.hdf") == 0
+    assert fast_map._check_scope(fim, tmp_path / "x.p01.hdf", False) == 0
 
 
 def test_resolve_storage_areas_reads_the_env(monkeypatch):
     monkeypatch.delenv(fast_map.STORAGE_AREAS_ENV, raising=False)
-    assert fast_map.STORAGE_AREAS_DEFAULT is False
-    assert fast_map.resolve_storage_areas(None) is False
-    assert fast_map.resolve_storage_areas(True) is True
+    assert fast_map.STORAGE_AREAS_DEFAULT is True
+    assert fast_map.resolve_storage_areas(None) is True
+    assert fast_map.resolve_storage_areas(False) is False
+    for value in ("0", "false", "NO", "off"):
+        monkeypatch.setenv(fast_map.STORAGE_AREAS_ENV, value)
+        assert fast_map.resolve_storage_areas(None) is False
+        assert fast_map.resolve_storage_areas(True) is True
     for value in ("1", "true", "YES", "on"):
         monkeypatch.setenv(fast_map.STORAGE_AREAS_ENV, value)
         assert fast_map.resolve_storage_areas(None) is True
         assert fast_map.resolve_storage_areas(False) is False
-    monkeypatch.setenv(fast_map.STORAGE_AREAS_ENV, "0")
-    assert fast_map.resolve_storage_areas(None) is False
     monkeypatch.setenv(fast_map.STORAGE_AREAS_ENV, "maybe")
     with pytest.raises(ValueError, match=fast_map.STORAGE_AREAS_ENV):
         fast_map.resolve_storage_areas(None)
@@ -163,15 +166,23 @@ def test_resolve_storage_areas_reads_the_env(monkeypatch):
 
 @patch("ras_commander.RasFim")
 def test_preflight_carries_the_storage_area_count(fim, tmp_path, monkeypatch):
+    monkeypatch.delenv(fast_map.STORAGE_AREAS_ENV, raising=False)
     monkeypatch.setattr(fast_map, "storage_areas_supported", lambda: True)
     monkeypatch.setattr(fast_map, "render_settings", lambda ras, mode: dict(_SLOPING))
     fim.validate_2d_model.return_value = {"storage_areas": 1}
-    render = fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None, storage_areas=True)
+    render = fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None)
     assert render["storage_areas"] == 1 and render["storage_areas_enabled"] is True
-    with pytest.raises(fast_map.FastMapUnavailable, match="opt-in"):
+    with pytest.raises(fast_map.FastMapUnavailable, match="disabled"):
+        fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None, storage_areas=False)
+    monkeypatch.setenv(fast_map.STORAGE_AREAS_ENV, "0")
+    with pytest.raises(fast_map.FastMapUnavailable, match="disabled"):
         fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None)
-    monkeypatch.setenv(fast_map.STORAGE_AREAS_ENV, "1")
-    assert fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None)["storage_areas"] == 1
+    assert (
+        fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None, storage_areas=True)[
+            "storage_areas"
+        ]
+        == 1
+    )
     fim.validate_2d_model.return_value = {"storage_areas": 0}
     render = fast_map.preflight(tmp_path / "x.p01.hdf", MagicMock(), None, storage_areas=False)
     assert "storage_areas" not in render and render["storage_areas_enabled"] is False
@@ -179,11 +190,11 @@ def test_preflight_carries_the_storage_area_count(fim, tmp_path, monkeypatch):
 
 @patch("ras_commander.RasFim")
 def test_product_functions_follow_the_preflight_opt_in(fim, tmp_path, new_engine, monkeypatch):
-    """A render from preflight carries the opt-in; it wins over the env var."""
+    """A render from preflight carries the storage-area setting; it wins over the env var."""
     monkeypatch.delenv(fast_map.STORAGE_AREAS_ENV, raising=False)
     fim.validate_2d_model.return_value = {"storage_areas": 1}
     fim.map_sloping_profiles.side_effect = lambda hdf, t, folder, **kw: _manifest(Path(folder))
-    with pytest.raises(fast_map.FastMapUnavailable, match="opt-in"):
+    with pytest.raises(fast_map.FastMapUnavailable, match="disabled"):
         fast_map.map_plan(
             tmp_path / "x.p07.hdf", tmp_path / "t.tif", tmp_path / "a",
             map_types=["depth"], render={**_SLOPING, "storage_areas_enabled": False},
@@ -736,28 +747,29 @@ def test_storage_area_plan_keeps_unqualified_products_on_rasmapper(tmp_path, mon
     assert calls["whole"]["map_types"] == ["arrival_time"]
 
 
-def test_storage_area_plan_goes_to_rasmapper_by_default(tmp_path, monkeypatch, new_engine):
-    """User decision 2026-10-31: storage areas are opt-in; the reason is recorded."""
+def test_storage_area_plan_opt_out_goes_to_rasmapper(tmp_path, monkeypatch, new_engine):
+    """Opting out sends a storage-area plan wholly to RAS Mapper with the reason recorded."""
     monkeypatch.delenv(fast_map.STORAGE_AREAS_ENV, raising=False)
     with patch("ras_commander.RasFim") as fim:
         fim.validate_2d_model.return_value = {"storage_areas": 1}
         result, calls, rasmapper = _route(
             tmp_path, monkeypatch, _SLOPING, real_preflight=True, arrival_time=True,
+            fast_map_storage_areas=False,
         )
     assert calls == {}, "no fast-map product group runs"
     assert rasmapper == {"wse", "depth", "velocity", "arrival_time"}
     assert set(result.engines.values()) == {"rasmapper"}
     assert set(result.fast_map_skipped) == {"wse", "depth", "velocity", "arrival_time"}
-    assert "opt-in" in result.fast_map_skipped["wse"]
+    assert "disabled" in result.fast_map_skipped["wse"]
 
 
-def test_storage_area_opt_in_maps_level_pools(tmp_path, monkeypatch, new_engine):
+def test_storage_area_plan_maps_level_pools_by_default(tmp_path, monkeypatch, new_engine):
+    """User decision 2026-12-09: storage areas default on when supported."""
     monkeypatch.delenv(fast_map.STORAGE_AREAS_ENV, raising=False)
     with patch("ras_commander.RasFim") as fim:
         fim.validate_2d_model.return_value = {"storage_areas": 1}
         result, calls, rasmapper = _route(
             tmp_path, monkeypatch, _SLOPING, real_preflight=True, arrival_time=True,
-            fast_map_storage_areas=True,
         )
     assert calls["plan"]["render"]["storage_areas"] == 1
     assert calls["plan"]["render"]["storage_areas_enabled"] is True
