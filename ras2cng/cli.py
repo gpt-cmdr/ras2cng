@@ -1553,9 +1553,9 @@ def map_command(
         None, "--fast-map-storage-areas/--no-fast-map-storage-areas",
         help=(
             "With --engine fast-map, map plans with storage areas in Rust (level pools; "
-            "WSE/Depth, arrival time, percent inundated). Opt-in: slower than RAS Mapper "
-            "today, so by default such plans go to RAS Mapper. Default: "
-            "RAS2CNG_FAST_MAP_STORAGE_AREAS, else off"
+            "WSE/Depth, arrival time, percent inundated). Pass --no-fast-map-storage-areas "
+            "to send storage-area plans wholly to RAS Mapper. Default: "
+            "RAS2CNG_FAST_MAP_STORAGE_AREAS, else on"
         ),
     ),
     fast_map_terrain_crs_hash: Optional[str] = typer.Option(
@@ -1866,9 +1866,9 @@ def map_hdf_command(
         None, "--fast-map-storage-areas/--no-fast-map-storage-areas",
         help=(
             "With --engine fast-map, map plans with storage areas in Rust (level pools; "
-            "WSE/Depth, arrival time, percent inundated). Opt-in: slower than RAS Mapper "
-            "today, so by default such plans go to RAS Mapper. Default: "
-            "RAS2CNG_FAST_MAP_STORAGE_AREAS, else off"
+            "WSE/Depth, arrival time, percent inundated). Pass --no-fast-map-storage-areas "
+            "to send storage-area plans wholly to RAS Mapper. Default: "
+            "RAS2CNG_FAST_MAP_STORAGE_AREAS, else on"
         ),
     ),
     fast_map_terrain_crs_hash: Optional[str] = typer.Option(

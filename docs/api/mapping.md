@@ -142,8 +142,8 @@ ras2cng map /path/to/project /output/maps --engine fast-map \
 # Fail instead of falling back (qualification runs)
 ras2cng map /path/to/project /output/maps --engine fast-map --fast-map-strict
 
-# Map a plan with storage areas in Rust (opt-in; otherwise RAS Mapper maps it)
-ras2cng map /path/to/project /output/maps --fast-map-storage-areas
+# Opt out of Rust storage-area level pools (send storage-area plans to RAS Mapper)
+ras2cng map /path/to/project /output/maps --no-fast-map-storage-areas
 ```
 
 `RAS2CNG_MAP_ENGINE` selects the engine everywhere, including
@@ -154,7 +154,7 @@ to RAS Mapper without a terrain export.
 | Product | fast-map | Qualification against RAS Mapper |
 |---|---|---|
 | WSE, Depth (Max) | yes | identical float32 values and masks on five models (1.2–3.6× faster for horizontal and plain sloping, 1.8–7.3× for depth-weighted sloping faces; [evidence](https://rascommander.info/ras/development/fim-mapping-performance/)); Davis p02 and Bald Eagle bridges p05 again on the source-terrain path |
-| WSE, Depth with storage areas | **opt-in** (`--fast-map-storage-areas`; slower than RAS Mapper today), as RAS Mapper level pools, when the engine advertises `storage-area-level-pool/1` | identical on Bald Eagle p07 and p04 in every render mode (466,912 / 461,639 storage-area px); p07 Max sloping through `ras2cng map`: 0 mask and 0 bit differences on 1,345,691 px |
+| WSE, Depth with storage areas | **yes** (`--no-fast-map-storage-areas` to opt out), as RAS Mapper level pools, when the engine advertises `storage-area-level-pool/1` | identical on Bald Eagle p07 and p04 in every render mode (466,912 / 461,639 storage-area px); p07 Max sloping through `ras2cng map`: 0 mask and 0 bit differences on 1,345,691 px (`3.01 s` on fast-map 0.18.0 / `5.65 s` on 0.23.0 vs RAS Mapper `12.2 s`) |
 | Arrival time, percent time inundated | yes (`--no-fast-map-whole-simulation` to opt out) | identical on Davis p02 (4,879 px) and bridges p05 (959,043 px) at 0.5 ft, horizontal and plain sloping; with a storage area, p07 (1,333,183 px) |
 | Duration | yes, when the engine advertises RAS Mapper's recession rule (`rasmapper-backward-window-recession/1`); not with storage areas | identical on Davis p02 and bridges p05 at 0.5 ft |
 | Velocity (Max) | yes in plain sloping and horizontal when the engine advertises `velocity_depth`; `--no-fast-map-velocity` to opt out; not with storage areas | bridges p05: 0 value and 0 mask differences in sloping (973,902 px) and horizontal (973,532 px). Older engines: opt-in, plain sloping only |
@@ -168,8 +168,8 @@ A plan is sent to RAS Mapper instead when:
 | Condition | Why |
 |---|---|
 | 1D river reaches or cross sections | Outside the engine's method (`RasFim.validate_2d_model`) |
-| Storage areas, unless `--fast-map-storage-areas` (`fast_map_storage_areas=True`, `RAS2CNG_FAST_MAP_STORAGE_AREAS=1`) is given | Not a default until it is faster than RAS Mapper: Bald Eagle p07 WSE + Depth took 18.7 s in Rust against 12.2 s. Opt in to map storage-area plans without HEC-RAS (Linux, FIM batches) |
-| Storage areas, opted in, with an engine that does not advertise `storage-area-level-pool/1` | It would leave the storage-area pixels blank |
+| Storage areas, when `--no-fast-map-storage-areas` (`fast_map_storage_areas=False`, `RAS2CNG_FAST_MAP_STORAGE_AREAS=0`) is given | Explicit opt-out; storage-area level pools are on by default when supported (`storage-area-level-pool/1`) |
+| Storage areas, with an engine that does not advertise `storage-area-level-pool/1` | It would leave the storage-area pixels blank |
 | A profile other than `Max` (per-profile products only; arrival, duration and percent are whole-simulation) | Timestep mapping is not wired through ras2cng yet. Decided before any terrain work |
 | No usable terrain | See below |
 | Engine missing or failed | No arithmetic fallback inside fast-map |
@@ -487,8 +487,8 @@ goes to RAS Mapper with the refusal recorded.
 Scope in ras2cng: the Max profile, plain sloping, unmodified terrains. A
 terrain with several source TIFFs is accepted (ras2cng passes the first one in
 the terrain HDF's priority order; the engine checks it and refuses a wrong
-one). Storage areas are included only with `--fast-map-storage-areas`.
-Anything else falls back to RAS Mapper. The boundary manifest records
+one). Storage areas are included by default (unless `--no-fast-map-storage-areas`
+is set). Anything else falls back to RAS Mapper. The boundary manifest records
 `ras2cng.boundary_method`.
 
 **Extra scope for deterministic boundaries**, on top of the pure-2D rules above (each falls
@@ -500,7 +500,7 @@ back to RAS Mapper on its own, so the rasters can still use Rust):
 | Terrain modifications | Refused by ras2cng before the engine runs (`terrain_modifications`): boundaries on modified terrains always go to RAS Mapper, even when the raster products use the native effective terrain with modifications |
 | `slopingPretty` render mode | Contours support horizontal and plain sloping only |
 | ras-commander without `RasFim.map_inundation_boundaries` | Introduced in ras-commander 0.113.0; ras2cng requires 0.119.0 |
-| Storage areas | The deterministic method draws 2D cells only; the level pool would be missing. The native-serial method includes them when storage areas are opted in |
+| Storage areas | The deterministic method draws 2D cells only; the level pool would be missing. The native-serial method includes them unless storage areas are disabled (`--no-fast-map-storage-areas`) |
 | A terrain CRS the engine and rasterio read differently (Davis), without `--fast-map-terrain-crs-hash` | The engine cannot name an EPSG code for it; ras2cng never guesses the identity (see below) |
 
 **User-supplied terrain CRS.** When the engine cannot name the terrain's EPSG
