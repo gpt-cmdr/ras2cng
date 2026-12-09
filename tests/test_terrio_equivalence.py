@@ -10,6 +10,7 @@ without the capability (stock 0.5.0), where the fallback is the only path.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -327,6 +328,16 @@ def test_gdal_engine_disables_terrio(monkeypatch):
     monkeypatch.setenv(cog.COG_ENGINE_ENV, "bogus")
     with pytest.raises(ValueError):
         cog.cog_engine()
+
+
+def test_terrio_cog_writer_rejects_metadata_only_signature(monkeypatch):
+    """Upstream PyPI terrio >= 0.12 adds metadata= without CLB's report_metadata=/area_matched_nan_valid=."""
+    monkeypatch.setenv(cog.COG_ENGINE_ENV, "auto")
+    monkeypatch.setitem(sys.modules, "terrio", _recording_terrio(writes_report=False))
+    assert cog.terrio_cog_writer() is None
+    fake_full = _recording_terrio(writes_report=True)
+    monkeypatch.setitem(sys.modules, "terrio", fake_full)
+    assert cog.terrio_cog_writer() is fake_full
 
 
 # ---------------------------------------------------------------------------

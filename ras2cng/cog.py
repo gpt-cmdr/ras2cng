@@ -183,12 +183,17 @@ def _terrio_signature_has(function: Any, *names: str) -> bool:
 
 
 def terrio_cog_writer():
-    """Return the ``terrio`` module when it writes area-matched COGs, else ``None``.
+    """Return the ``terrio`` module when it writes ras2cng-compatible area-matched COGs, else ``None``.
 
-    Capability-detected rather than version-pinned: ``Raster.write`` gained
-    ``metadata=`` in the same change as ``overview_resampling="area_matched"``
-    and ``PREDICTOR=YES`` with GDAL semantics (gpt-cmdr/terrio #9).  Stock
-    terrio 0.5.0 has neither, so it keeps the GDAL path.
+    Capability-detected rather than version-pinned: requires ``Raster.write``
+    to accept ``metadata=``, ``report_metadata=``, and
+    ``area_matched_nan_valid=`` (gpt-cmdr/terrio #9 + #23, shipped in CLB
+    builds >= 0.5.0.4).  Checking ``metadata=`` alone is not enough because
+    upstream PyPI ``terrio >= 0.12.0`` added ``metadata=`` and an
+    ``area_matched`` overview mode with different semantics (floor-sized
+    overviews on odd dimensions, band-1 ``OVERVIEW_*`` tags, and omitted
+    ``IMAGE_STRUCTURE.MAX_Z_ERROR`` on LERC).  Those installs cleanly fall
+    back to the GDAL path.
     """
 
     if cog_engine() == "gdal":
@@ -198,7 +203,12 @@ def terrio_cog_writer():
     except ImportError:
         return None
     raster = getattr(terrio, "Raster", None)
-    if raster is None or not _terrio_signature_has(getattr(raster, "write", None), "metadata"):
+    if raster is None or not _terrio_signature_has(
+        getattr(raster, "write", None),
+        "metadata",
+        "report_metadata",
+        "area_matched_nan_valid",
+    ):
         return None
     return terrio
 
@@ -1880,7 +1890,8 @@ def area_matched_cog(
     if terrio is None and factors and cog_engine() == "terrio":
         raise RuntimeError(
             f"{COG_ENGINE_ENV}=terrio, but the installed terrio cannot write area-matched "
-            "COGs (needs gpt-cmdr/terrio #9: Raster.write(metadata=, "
+            "COGs compatible with ras2cng (needs gpt-cmdr/terrio #9 + #23: "
+            "Raster.write(metadata=, report_metadata=, area_matched_nan_valid=, "
             "overview_resampling='area_matched'))."
         )
     if terrio is not None:
